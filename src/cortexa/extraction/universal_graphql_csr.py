@@ -10,8 +10,12 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}")
 SUGGESTION_RE = re.compile(
     r'Did you mean\s+([`"\\\'\w,\s\?]+)\??', re.IGNORECASE
 )
+ACTION_VERBS = (
+    r"go\s+to|open|visit|navigate|type|enter|input|click|press|tap|scroll|extract|scrape"
+)
 SPLIT_STEP_RE = re.compile(
-    r"\b(?:and\s+then|then|after\s+that)\b|[;\n]", re.IGNORECASE
+    rf"\b(?:and\s+then|then|after\s+that)\b|[;\n,]|(?:\band\b(?=\s+(?:{ACTION_VERBS})\b))",
+    re.IGNORECASE,
 )
 
 

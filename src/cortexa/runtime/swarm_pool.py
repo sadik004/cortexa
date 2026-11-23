@@ -64,6 +64,7 @@ class SwarmTaskItem:
     task_id: str = field(compare=False)
     url: str = field(compare=False)
     payload: Dict[str, Any] = field(default_factory=dict, compare=False)
+    timeout_sec: float = field(default=12.0, compare=False)
 
 
 class MultiTabSwarmPool:
@@ -75,6 +76,7 @@ class MultiTabSwarmPool:
         queue_maxsize: int = 100,
         target_memory_mb: float = 512.0,
         simulated_nofile_soft: int | None = None,
+        default_timeout_sec: float = 12.0,
     ) -> None:
         self.max_tabs = self.clamp_concurrency_by_ulimit(
             requested_tabs, simulated_nofile_soft
@@ -84,6 +86,7 @@ class MultiTabSwarmPool:
         )
         self.pid_governor = ChromiumMemoryPIDGovernor(target_mb=target_memory_mb)
         self.context_rotations = 0
+        self.default_timeout_sec = float(default_timeout_sec)
 
     @staticmethod
     def clamp_concurrency_by_ulimit(
@@ -101,13 +104,20 @@ class MultiTabSwarmPool:
         return max(1, min(int(requested), safe_max))
 
     async def enqueue(
-        self, task_id: str, url: str, priority: int = 10, payload: Dict[str, Any] | None = None
+        self,
+        task_id: str,
+        url: str,
+        priority: int = 10,
+        payload: Dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> None:
+        t_sec = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
         item = SwarmTaskItem(
             sort_index=-int(priority),
             task_id=task_id,
             url=url,
             payload=payload or {},
+            timeout_sec=t_sec,
         )
         await self.queue.put(item)
 
@@ -125,7 +135,21 @@ class MultiTabSwarmPool:
 
         async def _run_one(item: SwarmTaskItem) -> None:
             async with sem:
-                res = await worker_fn(item)
+                if item.timeout_sec > 0:
+                    try:
+                        res = await asyncio.wait_for(
+                            worker_fn(item), timeout=item.timeout_sec
+                        )
+                    except asyncio.TimeoutError:
+                        res = {
+                            "task_id": item.task_id,
+                            "url": item.url,
+                            "status": "TIMEOUT",
+                            "error": f"Tarpit timeout exceeded ({item.timeout_sec}s)",
+                            "timeout": True,
+                        }
+                else:
+                    res = await worker_fn(item)
                 results.append(res)
 
         items: List[SwarmTaskItem] = []

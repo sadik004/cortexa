@@ -17,9 +17,15 @@ class PooledClearanceToken:
     ttl_seconds: float = 1800.0
     use_count: int = 0
     burn_strikes: int = 0
+    status_code: int = 200
+    is_challenge: bool = False
 
     def is_expired(self, now: float) -> bool:
         return (now - self.created_at) >= self.ttl_seconds
+
+    @property
+    def is_verified(self) -> bool:
+        return int(self.status_code) == 200 and not bool(self.is_challenge)
 
 
 class ClearanceTokenPool:
@@ -29,10 +35,13 @@ class ClearanceTokenPool:
         self.max_strikes = max(1, int(max_strikes))
         self._pools: Dict[str, List[PooledClearanceToken]] = {}
 
-    def add_token(self, token: PooledClearanceToken) -> None:
+    def add_token(self, token: PooledClearanceToken) -> bool:
+        if not token.is_verified:
+            return False
         dom = token.domain.strip().lower()
         bucket = self._pools.setdefault(dom, [])
         bucket.append(token)
+        return True
 
     def acquire_token(
         self, domain: str, now: Optional[float] = None
@@ -43,7 +52,9 @@ class ClearanceTokenPool:
         valid = [
             t
             for t in bucket
-            if not t.is_expired(curr) and t.burn_strikes < self.max_strikes
+            if not t.is_expired(curr)
+            and t.burn_strikes < self.max_strikes
+            and t.is_verified
         ]
         self._pools[dom] = valid
         if not valid:

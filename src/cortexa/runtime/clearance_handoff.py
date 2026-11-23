@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import time
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
 import uuid
 
@@ -36,6 +36,30 @@ class ClearanceHandoffBridge:
         self._leases: Dict[str, ClearanceLease] = {}
         self._tickets: Dict[str, HandoffTicket] = {}
 
+    def promote_verified_lease(
+        self,
+        url_or_domain: str,
+        cookies: Dict[str, str],
+        user_agent: str,
+        status_code: int = 200,
+        is_challenge: bool = False,
+        proxy_url: Optional[str] = None,
+        ttl_seconds: float = 1800.0,
+        now: Optional[float] = None,
+    ) -> Tuple[str, Optional[ClearanceLease]]:
+        """Pre-promotion check: only verified 200 non-challenge captures get leased for HTTP promotion."""
+        if int(status_code) != 200 or bool(is_challenge):
+            return "CHALLENGE_NOT_CLEARED", None
+        lease = self.promote_lease(
+            url_or_domain=url_or_domain,
+            cookies=cookies,
+            user_agent=user_agent,
+            proxy_url=proxy_url,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+        return "LEASE_PROMOTED", lease
+
     def promote_lease(
         self,
         url_or_domain: str,
@@ -44,7 +68,11 @@ class ClearanceHandoffBridge:
         proxy_url: Optional[str] = None,
         ttl_seconds: float = 1800.0,
         now: Optional[float] = None,
-    ) -> ClearanceLease:
+        status_code: Optional[int] = None,
+        is_challenge: bool = False,
+    ) -> Optional[ClearanceLease]:
+        if (status_code is not None and int(status_code) != 200) or bool(is_challenge):
+            return None
         dom = _normalize_domain(url_or_domain)
         lease = ClearanceLease(
             domain=dom,
