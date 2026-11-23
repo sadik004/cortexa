@@ -70,7 +70,14 @@ class DualEngineSSRCSRDriftAuditor:
 
             return set()
 
-        cleaned = re.sub(r"<[^>]+>", " ", html_or_text)
+        stripped = re.sub(
+            r"<(script|style|noscript)[^>]*>.*?</\1>",
+            " ",
+            html_or_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+
+        cleaned = re.sub(r"<[^>]+>", " ", stripped)
 
         return set(re.findall(r"[^\W_]+", cleaned.lower(), flags=re.UNICODE))
 

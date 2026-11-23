@@ -1491,6 +1491,13 @@ class Cortexa:
             raw_html = str(live_resp.get("body", ""))
             clearance_reused = bool(live_resp.get("clearance_reused", False))
             execution_tier = str(live_resp.get("execution_tier", "TIER_2_JA4"))
+            is_challenge = self.clearance_bridge.is_challenge_response(
+                status_code, live_resp.get("headers") or {}, raw_html
+            )
+            if status_code != 200 or is_challenge:
+                if execution_tier == "HTTP_PROMOTED_AFTER_BROWSER_SOLVE":
+                    execution_tier = "CHALLENGE_NOT_CLEARED"
+                warnings.append("CHALLENGE_NOT_CLEARED")
             self.proxy_rotator.record_outcome(
                 selected_proxy,
                 status_code,

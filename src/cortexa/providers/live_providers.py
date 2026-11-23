@@ -314,6 +314,19 @@ class PlaywrightBrowserPoolProvider:
                 page = await context.new_page()
                 await self._navigate_and_settle(page, url, wait_selector=wait_selector)
                 raw_cookies = await context.cookies()
+                has_cf = any(c.get("name") == "cf_clearance" for c in raw_cookies)
+                if not has_cf:
+                    try:
+                        title = await page.title()
+                        if "Just a moment" in title or "Cloudflare" in title:
+                            await page.wait_for_function(
+                                "() => !document.title.includes('Just a moment') && !document.title.includes('Cloudflare')",
+                                timeout=min(6000, self.timeout_ms),
+                            )
+                            raw_cookies = await context.cookies()
+                    except Exception as cf_wait_err:
+                        cf_wait_status = type(cf_wait_err).__name__
+                        logging.getLogger(__name__).debug(f"Challenge settlement polling ended: {cf_wait_status}")
                 cookie_map = {str(c["name"]): str(c["value"]) for c in raw_cookies if c.get("name")}
                 ua = str(await page.evaluate("() => navigator.userAgent"))
                 domain = BrowserClearanceBridge.extract_domain(url)

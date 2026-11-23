@@ -282,21 +282,24 @@ class BrowserClearanceBridge:
         )
         retry_status = int(retry_resp.get("status", 200))
         retry_rtt = float(retry_resp.get("rtt_ms", 200.0))
+        is_still_challenge = self.is_challenge_response(
+            retry_status, retry_resp.get("headers") or {}, str(retry_resp.get("body", ""))
+        )
         if (
             self.proxy_rotator is not None
             and new_lease.proxy_url is not None
-            and not self.is_challenge_response(
-                retry_status, retry_resp.get("headers") or {}, str(retry_resp.get("body", ""))
-            )
+            and not is_still_challenge
         ):
             self.proxy_rotator.report_success(new_lease.proxy_url, latency_ms=retry_rtt)
 
         new_lease.reuse_count += 1
         self.stats["promoted_http_reuses"] += 1
+        promotion_cleared = (retry_status == 200 and not is_still_challenge)
         return {
             **retry_resp,
-            "execution_tier": "HTTP_PROMOTED_AFTER_BROWSER_SOLVE",
-            "clearance_reused": True,
+            "execution_tier": "HTTP_PROMOTED_AFTER_BROWSER_SOLVE" if promotion_cleared else "CHALLENGE_NOT_CLEARED",
+            "clearance_reused": promotion_cleared,
             "tls_impersonate": promoted_tls,
             "clearance_cookies": dict(new_lease.cookies),
+            "challenge_cleared": promotion_cleared,
         }

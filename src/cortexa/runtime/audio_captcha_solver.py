@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import array
 import math
 import struct
 from typing import List, Sequence
@@ -70,7 +71,7 @@ class OfflineAudioChallengeDecoder:
         return header + pcm_bytes
 
     @staticmethod
-    def unpack_wav_pcm16(wav_bytes: bytes) -> tuple[int, List[int]]:
+    def unpack_wav_pcm16(wav_bytes: bytes) -> tuple[int, Sequence[int]]:
         if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
             raise ValueError("Invalid RIFF/WAVE header")
         sample_rate = 8000
@@ -90,7 +91,8 @@ class OfflineAudioChallengeDecoder:
         if not pcm_payload and len(wav_bytes) > 44:
             pcm_payload = wav_bytes[44:]
         count = len(pcm_payload) // 2
-        samples = list(struct.unpack(f"<{count}h", pcm_payload[: count * 2]))
+        samples = array.array("h")
+        samples.frombytes(pcm_payload[: count * 2])
         return int(sample_rate), samples
 
     def decode_wav(
@@ -105,20 +107,23 @@ class OfflineAudioChallengeDecoder:
         frame_rms: List[float] = []
         frame_zcr: List[float] = []
         for f_idx in range(n_frames):
-            chunk = samples[f_idx * frame_size : (f_idx + 1) * frame_size]
-            chunk_len = len(chunk)
-            sq_sum = 0
+            start = f_idx * frame_size
+            end = start + frame_size
+            if frame_size <= 0 or start >= len(samples):
+                frame_rms.append(0.0)
+                frame_zcr.append(0.0)
+                continue
+            prev_s = samples[start]
+            sq_sum = prev_s * prev_s
             zc_count = 0
-            prev_s = chunk[0] if chunk_len > 0 else 0
-            for s in chunk:
-                sq_sum += s * s
-            for i in range(1, chunk_len):
-                curr_s = chunk[i]
-                if (prev_s >= 0 and curr_s < 0) or (prev_s < 0 and curr_s >= 0):
+            for i in range(start + 1, end):
+                curr_s = samples[i]
+                sq_sum += curr_s * curr_s
+                if (prev_s < 0) != (curr_s < 0):
                     zc_count += 1
                 prev_s = curr_s
-            rms = math.sqrt(sq_sum / chunk_len) if chunk_len > 0 else 0.0
-            zc = zc_count / float(max(1, chunk_len - 1))
+            rms = math.sqrt(sq_sum / frame_size)
+            zc = zc_count / float(frame_size - 1 if frame_size > 1 else 1)
             frame_rms.append(rms)
             frame_zcr.append(zc)
             if rms >= energy_threshold and not in_burst:

@@ -58,9 +58,23 @@ class DirectWriteSubpixelShield:
 
             "  const metrics = origMeasureText.call(this, text); "
 
-            "  const qWidth = Math.round(metrics.width * 32.0) / 32.0; "
+            "  const _q = (v) => typeof v === 'number' && !isNaN(v) ? Math.round(v * 32.0) / 32.0 : v; "
 
-            "  Object.defineProperty(metrics, 'width', { get: () => qWidth, configurable: true }); "
+            "  const props = ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent']; "
+
+            "  for (let i = 0; i < props.length; i++) { "
+
+            "    const p = props[i]; "
+
+            "    if (p in metrics) { "
+
+            "      const qv = _q(metrics[p]); "
+
+            "      Object.defineProperty(metrics, p, { get: () => qv, configurable: true }); "
+
+            "    } "
+
+            "  } "
 
             "  return metrics; "
 

@@ -83,13 +83,23 @@ class GraphQLClairvoyanceReverseParser:
     _GQL_UNSAFE_ID_CHARS = ('"', "\\", "{", "}", "\n", "\r", "\x00")
 
 
-    def build_aliased_batch(self, entity_name: str, ids: List[str], fields: List[str]) -> BatchQueryRequest:
+    def build_aliased_batch(
+        self,
+        entity_name: str,
+        ids: List[str],
+        fields: List[str],
+        id_arg_name: str = "id",
+    ) -> BatchQueryRequest:
 
         # [AI_SLOT_START: BUILD_ALIASED_GRAPHQL_BATCH]
 
         if not self._GQL_IDENT_RE.fullmatch(entity_name or ""):
 
             raise ValueError(f"Unsafe GraphQL entity_name: {entity_name!r}")
+
+        if not self._GQL_IDENT_RE.fullmatch(id_arg_name or ""):
+
+            raise ValueError(f"Unsafe GraphQL id_arg_name: {id_arg_name!r}")
 
         validated_fields = list(fields) if fields else ["id"]
 
@@ -123,7 +133,7 @@ class GraphQLClairvoyanceReverseParser:
 
             aliases.append(alias)
 
-            parts.append(f"{alias}: {entity_name}(id: {safe_id_literal}) {{ {field_block} }}")
+            parts.append(f"{alias}: {entity_name}({id_arg_name}: {safe_id_literal}) {{ {field_block} }}")
 
         query_str = "query { " + " ".join(parts) + " }"
 

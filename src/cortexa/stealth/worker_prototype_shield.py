@@ -13,7 +13,13 @@ class WorkerShieldConfig(BaseModel):
 
     spoof_hardware_concurrency: int = 8
 
+    spoof_device_memory: int = 8
+
     spoof_platform: str = "Win32"
+
+    unmasked_vendor: str = "Google Inc. (NVIDIA)"
+
+    unmasked_renderer: str = "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
 
 
 
@@ -35,10 +41,21 @@ class WorkerPrototypeSandboxShield:
 
 
 
-    def generate_worker_shim_script(self) -> str:
+    def generate_worker_shim_script(
+        self,
+        hardware_concurrency: int | None = None,
+        device_memory: int | None = None,
+        unmasked_vendor: str | None = None,
+        unmasked_renderer: str | None = None,
+    ) -> str:
         # [AI_SLOT_START: GENERATE_WORKER_PROTOTYPE_SHIM]
-        cores = self.config.spoof_hardware_concurrency
+        cores = hardware_concurrency if hardware_concurrency is not None else self.config.spoof_hardware_concurrency
+        dev_mem = device_memory if device_memory is not None else getattr(self.config, "spoof_device_memory", 8)
         plat = self.config.spoof_platform
+        v_str = unmasked_vendor or getattr(self.config, "unmasked_vendor", "Google Inc. (NVIDIA)")
+        r_str = unmasked_renderer or getattr(self.config, "unmasked_renderer", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)")
+        v_json = json.dumps(v_str)
+        r_json = json.dumps(r_str)
         cloak_prelude = get_native_cloak_prelude_js()
         return f"""(() => {{
     const flag = Symbol.for('cortexa.worker.shim');
@@ -56,12 +73,29 @@ class WorkerPrototypeSandboxShield:
             if (navProto) {{
                 try {{ delete self.navigator.hardwareConcurrency; }} catch(e) {{}}
                 Object.defineProperty(navProto, 'hardwareConcurrency', {{ get: () => {cores}, configurable: true, enumerable: true }});
+                try {{ delete self.navigator.deviceMemory; }} catch(e) {{}}
+                Object.defineProperty(navProto, 'deviceMemory', {{ get: () => {dev_mem}, configurable: true, enumerable: true }});
                 try {{ delete self.navigator.platform; }} catch(e) {{}}
                 Object.defineProperty(navProto, 'platform', {{ get: () => '{plat}', configurable: true, enumerable: true }});
                 try {{ delete self.navigator.webdriver; }} catch(e) {{}}
                 Object.defineProperty(navProto, 'webdriver', {{ get: () => false, configurable: true, enumerable: true }});
             }}
         }} catch (e) {{}}
+        if (typeof self.OffscreenCanvas !== 'undefined') {{
+            const origGetContext = self.OffscreenCanvas.prototype.getContext;
+            self.OffscreenCanvas.prototype.getContext = function(type, ...args) {{
+                const ctx = origGetContext.apply(this, [type, ...args]);
+                if (ctx && (type === 'webgl' || type === 'webgl2')) {{
+                    const origGetParam = ctx.getParameter;
+                    ctx.getParameter = function(param) {{
+                        if (param === 37445) return {v_json};
+                        if (param === 37446) return {r_json};
+                        return origGetParam.apply(this, [param]);
+                    }};
+                }}
+                return ctx;
+            }};
+        }}
     }})();
     `;
 
@@ -109,14 +143,19 @@ class WorkerPrototypeSandboxShield:
 
     def generate_shared_worker_and_offscreen_canvas_shield(
         self,
-        unmasked_vendor: str = "Google Inc. (NVIDIA)",
-        unmasked_renderer: str = "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        unmasked_vendor: str | None = None,
+        unmasked_renderer: str | None = None,
+        hardware_concurrency: int | None = None,
+        device_memory: int | None = None,
     ) -> str:
         """Full Level-5 Quantum Worker & SharedWorker + OffscreenCanvas WebGL 37445/37446 stealth shim."""
-        cores = self.config.spoof_hardware_concurrency
+        cores = hardware_concurrency if hardware_concurrency is not None else self.config.spoof_hardware_concurrency
+        dev_mem = device_memory if device_memory is not None else getattr(self.config, "spoof_device_memory", 8)
         plat = self.config.spoof_platform
-        v_json = json.dumps(unmasked_vendor)
-        r_json = json.dumps(unmasked_renderer)
+        v_str = unmasked_vendor or getattr(self.config, "unmasked_vendor", "Google Inc. (NVIDIA)")
+        r_str = unmasked_renderer or getattr(self.config, "unmasked_renderer", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)")
+        v_json = json.dumps(v_str)
+        r_json = json.dumps(r_str)
         cloak_prelude = get_native_cloak_prelude_js()
         return f"""(() => {{
     const flag = Symbol.for('cortexa.sharedworker.shield');
@@ -134,6 +173,8 @@ class WorkerPrototypeSandboxShield:
             if (navProto) {{
                 try {{ delete self.navigator.hardwareConcurrency; }} catch(e) {{}}
                 Object.defineProperty(navProto, 'hardwareConcurrency', {{ get: () => {cores}, configurable: true, enumerable: true }});
+                try {{ delete self.navigator.deviceMemory; }} catch(e) {{}}
+                Object.defineProperty(navProto, 'deviceMemory', {{ get: () => {dev_mem}, configurable: true, enumerable: true }});
                 try {{ delete self.navigator.platform; }} catch(e) {{}}
                 Object.defineProperty(navProto, 'platform', {{ get: () => '{plat}', configurable: true, enumerable: true }});
                 try {{ delete self.navigator.webdriver; }} catch(e) {{}}
