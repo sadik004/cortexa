@@ -83,11 +83,14 @@ class TimeTravelCheckpointEngine:
         return [u for u in candidate_urls if u not in done]
 
     @staticmethod
-    def build_wayback_cdx_query_url(target_url: str, limit: int = 1) -> str:
+    def build_wayback_cdx_query_url(
+        target_url: str, limit: int = 1, latest: bool = True
+    ) -> str:
         encoded = quote(target_url, safe="")
+        sort_suffix = "&sort=reverse" if latest else ""
         return (
             f"https://web.archive.org/cdx/search/cdx?url={encoded}"
-            f"&output=json&fl=timestamp,original&filter=statuscode:200&collapse=digest&limit={int(limit)}"
+            f"&output=json&fl=timestamp,original&filter=statuscode:200&collapse=digest&limit={int(limit)}{sort_suffix}"
         )
 
     @staticmethod

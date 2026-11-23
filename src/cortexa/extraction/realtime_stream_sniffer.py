@@ -121,3 +121,18 @@ class RealtimeStreamHarvester:
                     )
                 )
         return messages
+
+    @staticmethod
+    def create_deadline_budget(duration_seconds: float = 4.0) -> float:
+        """Returns the monotonic absolute deadline for streaming loops."""
+        import time
+        return time.perf_counter() + max(0.1, float(duration_seconds))
+
+    @staticmethod
+    def remaining_deadline_slice(deadline: float, max_slice: float = 0.25) -> float:
+        """Calculates safe remaining timeout slice bounded by max_slice to prevent loop drift."""
+        import time
+        rem = deadline - time.perf_counter()
+        if rem <= 0.0:
+            return 0.0
+        return min(float(max_slice), rem)

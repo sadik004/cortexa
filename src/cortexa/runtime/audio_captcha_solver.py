@@ -106,13 +106,19 @@ class OfflineAudioChallengeDecoder:
         frame_zcr: List[float] = []
         for f_idx in range(n_frames):
             chunk = samples[f_idx * frame_size : (f_idx + 1) * frame_size]
-            sq_sum = sum(float(s) * float(s) for s in chunk)
-            rms = math.sqrt(sq_sum / len(chunk))
-            zc = sum(
-                1
-                for i in range(1, len(chunk))
-                if (chunk[i - 1] >= 0 > chunk[i]) or (chunk[i - 1] < 0 <= chunk[i])
-            ) / float(max(1, len(chunk) - 1))
+            chunk_len = len(chunk)
+            sq_sum = 0
+            zc_count = 0
+            prev_s = chunk[0] if chunk_len > 0 else 0
+            for s in chunk:
+                sq_sum += s * s
+            for i in range(1, chunk_len):
+                curr_s = chunk[i]
+                if (prev_s >= 0 and curr_s < 0) or (prev_s < 0 and curr_s >= 0):
+                    zc_count += 1
+                prev_s = curr_s
+            rms = math.sqrt(sq_sum / chunk_len) if chunk_len > 0 else 0.0
+            zc = zc_count / float(max(1, chunk_len - 1))
             frame_rms.append(rms)
             frame_zcr.append(zc)
             if rms >= energy_threshold and not in_burst:

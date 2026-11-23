@@ -68,3 +68,33 @@ class VirtualScrollHarvester:
 
     def get_accumulated_rows(self) -> List[Dict[str, Any]]:
         return list(self._ordered_rows)
+
+    @staticmethod
+    def build_container_scroll_script(delta_y: int = 400) -> str:
+        """Constructs a client-side JS evaluation script that detects inner virtualized scrollable containers (scrollHeight > clientHeight + overflow-y auto/scroll) and scrolls them, falling back to window.scrollBy."""
+        return f"""
+(() => {{
+    const delta = {int(delta_y)};
+    const targets = Array.from(document.querySelectorAll('*')).filter(el => {{
+        const sh = el.scrollHeight;
+        const ch = el.clientHeight;
+        if (sh > ch + 50 && ch > 80) {{
+            const style = window.getComputedStyle(el);
+            const ofy = style.overflowY;
+            return ofy === 'auto' || ofy === 'scroll' || ofy === 'overlay' || el.classList.contains('ag-body-viewport') || el.classList.contains('ag-body-vertical-scroll-viewport');
+        }}
+        return false;
+    }}).sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
+
+    if (targets.length > 0) {{
+        const el = targets[0];
+        const prev = el.scrollTop;
+        el.scrollTop += delta;
+        el.dispatchEvent(new Event('scroll', {{ bubbles: true }}));
+        return {{ target: 'container', tag: el.tagName, className: String(el.className).slice(0, 50), prev, current: el.scrollTop }};
+    }}
+    const prev = window.scrollY;
+    window.scrollBy(0, delta);
+    return {{ target: 'window', prev, current: window.scrollY }};
+}})();
+""".strip()

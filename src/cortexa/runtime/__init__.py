@@ -38,6 +38,7 @@ from cortexa.runtime.form_auth_agent import CognitiveFormAuthAgent
 from cortexa.runtime.oopif_frame_bridge import (
     CDPCommandEnvelope,
     OOPIFFrameBridge,
+    UnifiedSubframeTarget,
 )
 from cortexa.runtime.proxy_fraud_scorer import (
     KNOWN_DATACENTER_ASNS,
@@ -111,5 +112,6 @@ __all__ = [
     "StatefulEvasionTracker",
     "SwarmTaskItem",
     "SystemicErrorTaxonomy",
+    "UnifiedSubframeTarget",
     "WatermarkConfig",
 ]
