@@ -102,6 +102,33 @@ class CascadingSelfHealingResolver:
 
 
 
+    @staticmethod
+    def _disambiguate_selector(el: dict[str, str], live_dom_elements: List[dict[str, str]]) -> str:
+        raw_css = (el.get("css") or "").strip()
+        bare_tags = {"a", "button", "div", "span", "p", "li", "input", "select", "textarea", "form", "section"}
+        is_bare = raw_css.lower() in bare_tags or not raw_css
+        match_count = sum(1 for item in live_dom_elements if (item.get("css") or "").strip() == raw_css) if raw_css else 0
+        if not is_bare and match_count == 1:
+            return raw_css
+
+        tag = (raw_css.split(".")[0].split("#")[0].split("[")[0] if raw_css else "") or el.get("role") or "a"
+        tag_name = tag if tag else "a"
+
+        aria_label = el.get("aria_label") or el.get("aria-label")
+        if aria_label:
+            return f'{tag_name}[aria-label="{aria_label.strip()}"]'
+
+        text = (el.get("text") or "").strip()
+        if text:
+            clean_text = text.replace('"', '\\"').replace("\n", " ")[:40].strip()
+            return f'{tag_name}:has-text("{clean_text}")'
+
+        role = el.get("role")
+        if role and role.lower() != tag_name.lower():
+            return f'{tag_name}[role="{role.strip()}"]'
+
+        return raw_css or tag_name
+
     def resolve(self, target: SelectorTarget, live_dom_elements: List[dict[str, str]]) -> ResolutionResult:
 
         # [AI_SLOT_START: FOUR_TIER_CASCADING_RESOLVE]
@@ -144,7 +171,7 @@ class CascadingSelfHealingResolver:
 
             for el in live_dom_elements:
 
-                if el.get("css") == cached_css:
+                if el.get("css") == cached_css or (self._disambiguate_selector(el, live_dom_elements) == cached_css):
 
                     return ResolutionResult(
 
@@ -178,9 +205,11 @@ class CascadingSelfHealingResolver:
 
             if target_text_norm and role_ok and el_text == target_text_norm:
 
+                disambiguated = self._disambiguate_selector(el, live_dom_elements)
+
                 return ResolutionResult(
 
-                    resolved_selector=el.get("css", ""),
+                    resolved_selector=disambiguated,
 
                     resolved_tier="SEMANTIC",
 
@@ -198,7 +227,7 @@ class CascadingSelfHealingResolver:
 
         best_ratio = 0.0
 
-        best_css = ""
+        best_el = None
 
         for el in live_dom_elements:
 
@@ -216,13 +245,15 @@ class CascadingSelfHealingResolver:
 
                     best_ratio = r
 
-                    best_css = el.get("css", "")
+                    best_el = el
 
-        if best_ratio >= 0.80 and best_css:
+        if best_ratio >= 0.80 and best_el is not None:
+
+            disambiguated = self._disambiguate_selector(best_el, live_dom_elements)
 
             return ResolutionResult(
 
-                resolved_selector=best_css,
+                resolved_selector=disambiguated,
 
                 resolved_tier="FUZZY",
 

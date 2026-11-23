@@ -118,6 +118,43 @@ class JavaScriptASTDeobfuscator:
 
 
 
+    @staticmethod
+    def _find_matching_brace(code: str, open_pos: int) -> int:
+        i = open_pos + 1
+        n = len(code)
+        depth = 1
+        while i < n and depth > 0:
+            ch = code[i]
+            if ch in ("'", '"', '`'):
+                quote = ch
+                i += 1
+                while i < n and code[i] != quote:
+                    if code[i] == "\\" and i + 1 < n:
+                        i += 2
+                    else:
+                        i += 1
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n and code[i + 1] == "/":
+                i += 2
+                while i < n and code[i] != "\n":
+                    i += 1
+                continue
+            if ch == "/" and i + 1 < n and code[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
+                    i += 1
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+            i += 1
+        return -1
+
     def eliminate_dead_code(self, code: str) -> tuple[str, int]:
 
         # [AI_SLOT_START: ELIMINATE_OPAQUE_DEAD_CODE]
@@ -127,24 +164,35 @@ class JavaScriptASTDeobfuscator:
             return ("", 0)
 
         cleaned = code
-
         removed = 0
+        dead_pattern = re.compile(r"if\s*\(\s*(?:false|0|!1|!true)\s*\)\s*\{")
 
-        for _ in range(16):
-
-            cleaned_else, r_else = self._DEAD_BRANCH_WITH_ELSE_RE.subn(lambda m: m.group(2).strip(), cleaned)
-
-            cleaned_plain, r_plain = self._DEAD_BRANCH_RE.subn("", cleaned_else)
-
-            step_removed = r_else + r_plain
-
-            removed += step_removed
-
-            cleaned = cleaned_plain
-
-            if step_removed == 0:
-
+        for _ in range(32):
+            m = dead_pattern.search(cleaned)
+            if not m:
                 break
+
+            open_brace = m.end() - 1
+            close_brace = self._find_matching_brace(cleaned, open_brace)
+            if close_brace == -1:
+                break
+
+            start_idx = m.start()
+            end_idx = close_brace + 1
+
+            rest = cleaned[end_idx:]
+            else_m = re.match(r"^\s*else\s*\{", rest)
+            if else_m:
+                else_open = end_idx + else_m.end() - 1
+                else_close = self._find_matching_brace(cleaned, else_open)
+                if else_close != -1:
+                    else_body = cleaned[else_open + 1 : else_close]
+                    cleaned = cleaned[:start_idx] + else_body.strip() + cleaned[else_close + 1:]
+                    removed += 1
+                    continue
+
+            cleaned = cleaned[:start_idx] + cleaned[end_idx:]
+            removed += 1
 
         return (cleaned.strip(), removed)
 

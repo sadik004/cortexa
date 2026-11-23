@@ -108,6 +108,11 @@ class SQLiteSelectorMemoryStore:
 
         # [AI_SLOT_START: RECORD_SELECTOR_OUTCOME]
 
+        sel_clean = (selector or "").strip().lower()
+        bare_tags = {"a", "button", "div", "span", "p", "li", "input", "select", "textarea", "form", "section"}
+        if not sel_clean or sel_clean in bare_tags:
+            return
+
         hit_inc = 1 if success else 0
 
         fail_inc = 0 if success else 1

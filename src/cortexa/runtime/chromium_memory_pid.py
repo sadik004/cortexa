@@ -156,6 +156,29 @@ class ChromiumMemoryPIDController:
 
         # [AI_SLOT_END: CHROMIUM_MEMORY_PID_UPDATE]
 
+    @staticmethod
+    def measure_process_tree_rss_mb(pid: int) -> float:
+        """Measures aggregate RSS in MB for a PID and all its recursive child processes (e.g. Chromium renderers)."""
+        import psutil
+        try:
+            parent = psutil.Process(pid)
+            total_rss = parent.memory_info().rss
+            for child in parent.children(recursive=True):
+                try:
+                    total_rss += child.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as child_err:
+                    child_status = type(child_err).__name__
+                    continue
+            return round(total_rss / (1024.0 * 1024.0), 2)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as proc_err:
+            proc_status = type(proc_err).__name__
+            return 0.0
+
+    def update_from_pid(self, pid: int) -> PIDActionReport:
+        """Updates PID controller with the aggregate RSS of the process tree rooted at pid."""
+        aggregate_rss = self.measure_process_tree_rss_mb(pid)
+        return self.update(aggregate_rss)
+
 class OSResourceGuard:
 
     """POSIX ulimit RLIMIT_NOFILE inspector preventing Errno 24 socket & file-descriptor starvation."""

@@ -144,50 +144,56 @@ class ShannonEntropyGuard:
 
                 )
 
-        if not stripped.isascii():
+        # HTML script-to-text ratio & visible text entropy analysis
+        low_text = text.lower()
+        is_html = "<html" in low_text or "<body" in low_text or "<script" in low_text or "<div" in low_text
+        if is_html:
+            scripts = "".join(re.findall(r"<script[\s\S]*?</script>", text, re.IGNORECASE))
+            styles = "".join(re.findall(r"<style[\s\S]*?</style>", text, re.IGNORECASE))
+            cleaned_html = re.sub(r"<script[\s\S]*?</script>", "", text, flags=re.IGNORECASE)
+            cleaned_html = re.sub(r"<style[\s\S]*?</style>", "", cleaned_html, flags=re.IGNORECASE)
+            visible_text = re.sub(r"<[^>]+>", " ", cleaned_html)
+            visible_text = re.sub(r"\s+", " ", visible_text).strip()
 
-            ctrl_hits = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\r\n\t")
+            script_bytes = len(scripts) + len(styles)
+            visible_bytes = len(visible_text)
+            script_ratio = script_bytes / max(1, len(text))
 
-            if ctrl_hits / max(1, len(sample)) <= 0.02 and ws_count <= len(sample) // 48:
-
+            # Challenge / bot-shield pages typically have tiny visible text and massive obfuscated script payload
+            if (script_ratio > 0.45 and visible_bytes < 1500) or (script_bytes > 2000 and visible_bytes < 500):
                 return EntropyAuditReport(
-
                     entropy_bits=entropy,
-
                     char_count=n,
-
-                    classification="HEALTHY",
-
-                    is_valid=True,
-
+                    classification="ENCRYPTED_NOISE",
+                    is_valid=False,
                 )
 
-            if ctrl_hits / max(1, len(sample)) <= 0.02:
+            if visible_text and len(visible_text) >= 10:
+                vis_entropy = self.calculate_entropy(visible_text)
+                if vis_entropy > self.max_entropy:
+                    return EntropyAuditReport(
+                        entropy_bits=vis_entropy,
+                        char_count=n,
+                        classification="ENCRYPTED_NOISE",
+                        is_valid=False,
+                    )
 
+        if not stripped.isascii():
+            ctrl_hits = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\r\n\t")
+            if ctrl_hits / max(1, len(sample)) > 0.05:
                 return EntropyAuditReport(
-
                     entropy_bits=entropy,
-
                     char_count=n,
-
-                    classification="HEALTHY",
-
-                    is_valid=True,
-
+                    classification="ENCRYPTED_NOISE",
+                    is_valid=False,
                 )
 
         if entropy > self.max_entropy:
-
             return EntropyAuditReport(
-
                 entropy_bits=entropy,
-
                 char_count=n,
-
                 classification="ENCRYPTED_NOISE",
-
                 is_valid=False,
-
             )
 
         return EntropyAuditReport(

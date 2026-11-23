@@ -36,7 +36,24 @@ class SmartAcquisitionRouter:
 
 
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: str | None = None) -> None:
+
+        self.db_path = db_path
+        self._conn = None
+        if self.db_path:
+            import sqlite3
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS domain_tiers (
+                    domain TEXT PRIMARY KEY,
+                    tier TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            self._conn.commit()
 
         self._challenge_tokens = (
 
@@ -56,13 +73,28 @@ class SmartAcquisitionRouter:
 
         )
 
-
-
-
+    @staticmethod
+    def _extract_domain(url: str) -> str:
+        from urllib.parse import urlparse
+        netloc = urlparse(url).netloc.lower()
+        if ":" in netloc:
+            netloc = netloc.split(":")[0]
+        return netloc
 
     def evaluate_url(self, url: str) -> RoutingDecision:
 
         # [AI_SLOT_START: EVALUATE_PREFLIGHT_URL_ROUTE]
+
+        if self._conn is not None:
+            dom = self._extract_domain(url)
+            cur = self._conn.cursor()
+            row = cur.execute("SELECT tier FROM domain_tiers WHERE domain = ?;", (dom,)).fetchone()
+            if row and row[0] == "TIER_3_HEAVY_BROWSER":
+                return RoutingDecision(
+                    tier="TIER_3_HEAVY_BROWSER",
+                    reason="DOMAIN_TIER_MEMORY_HIT",
+                    target_url=url,
+                )
 
         low = url.lower()
 
@@ -100,6 +132,19 @@ class SmartAcquisitionRouter:
 
         if status_code in (401, 403, 429, 503):
 
+            if self._conn is not None:
+                import time
+                dom = self._extract_domain(current_url)
+                self._conn.execute(
+                    """
+                    INSERT INTO domain_tiers (domain, tier, updated_at)
+                    VALUES (?, 'TIER_3_HEAVY_BROWSER', ?)
+                    ON CONFLICT(domain) DO UPDATE SET tier='TIER_3_HEAVY_BROWSER', updated_at=excluded.updated_at;
+                    """,
+                    (dom, time.time()),
+                )
+                self._conn.commit()
+
             return RoutingDecision(
 
                 tier="TIER_3_HEAVY_BROWSER",
@@ -113,6 +158,19 @@ class SmartAcquisitionRouter:
         body_low = (html_body or "").lower()
 
         if any(tok in body_low for tok in self._challenge_tokens):
+
+            if self._conn is not None:
+                import time
+                dom = self._extract_domain(current_url)
+                self._conn.execute(
+                    """
+                    INSERT INTO domain_tiers (domain, tier, updated_at)
+                    VALUES (?, 'TIER_3_HEAVY_BROWSER', ?)
+                    ON CONFLICT(domain) DO UPDATE SET tier='TIER_3_HEAVY_BROWSER', updated_at=excluded.updated_at;
+                    """,
+                    (dom, time.time()),
+                )
+                self._conn.commit()
 
             return RoutingDecision(
 
