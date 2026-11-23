@@ -18,6 +18,7 @@ from cortexa.stealth.cookie_warmer import (
     WarmupHop,
 )
 from cortexa.stealth.dns_doh_resolver import (
+    DEFAULT_DOH_ENDPOINTS,
     DoHWirePacket,
     QTYPE_A,
     QTYPE_AAAA,
@@ -77,6 +78,7 @@ __all__ = [
     "CoherentPersona",
     "CoherentProfileLoader",
     "CookieWarmupScheduler",
+    "DEFAULT_DOH_ENDPOINTS",
     "DirectWriteSubpixelFontShield",
     "DirectWriteSubpixelShield",
     "DoHWirePacket",

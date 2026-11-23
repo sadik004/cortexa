@@ -19,7 +19,7 @@ import zlib
 
 _logger = logging.getLogger(__name__)
 
-from typing import List
+from typing import Any, AsyncIterator, Dict, Iterable, List, Optional
 
 
 
@@ -186,10 +186,101 @@ class CompressedStreamHarvester:
                     continue
 
         if len(payload) > self.max_decompressed_bytes:
-
             raise ValueError("Payload exceeds max_decompressed_bytes limit")
-
         return payload
+
+    async def stream_fetch_and_decompress(
+        self,
+        url_or_stream: Any,
+        http_client: Any = None,
+        max_compressed_bytes: int = 25 * 1024 * 1024,
+        max_decompressed_bytes: Optional[int] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> bytes:
+        """Stream-downloads and incrementally decompresses gzip content with early-abort guards.
+
+        Guards against:
+        1. Network-layer compression bombs where compressed stream exceeds max_compressed_bytes.
+        2. Memory-layer decompression bombs where inflated bytes exceed max_decompressed_bytes.
+        Aborts stream download immediately upon breach, preventing full memory buffering in httpx.
+        """
+        limit_decompressed = (
+            self.max_decompressed_bytes
+            if max_decompressed_bytes is None
+            else int(max_decompressed_bytes)
+        )
+        limit_compressed = int(max_compressed_bytes)
+
+        out = bytearray()
+        compressed_bytes_received = 0
+        decompressor = None
+        is_gzip = None
+
+        def _feed_chunk(chunk: bytes) -> None:
+            nonlocal compressed_bytes_received, decompressor, is_gzip
+            if not chunk:
+                return
+            compressed_bytes_received += len(chunk)
+            if compressed_bytes_received > limit_compressed:
+                raise ValueError(
+                    f"GZIP network stream exceeded max_compressed_bytes limit ({compressed_bytes_received} > {limit_compressed})"
+                )
+
+            if is_gzip is None:
+                if len(chunk) >= 2 and chunk[:2] == b"\x1f\x8b":
+                    is_gzip = True
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                else:
+                    is_gzip = False
+
+            if is_gzip and decompressor is not None:
+                remaining_quota = limit_decompressed - len(out) + 1
+                part = decompressor.decompress(chunk, remaining_quota)
+                out.extend(part)
+                if len(out) > limit_decompressed:
+                    raise ValueError(
+                        f"GZIP stream exceeded max_decompressed_bytes bomb guard ({len(out)} > {limit_decompressed})"
+                    )
+            else:
+                out.extend(chunk)
+                if len(out) > limit_decompressed:
+                    raise ValueError(
+                        f"Stream exceeded max_decompressed_bytes bomb guard ({len(out)} > {limit_decompressed})"
+                    )
+
+        if isinstance(url_or_stream, str):
+            url = url_or_stream
+            req_headers = {"Accept-Encoding": "identity", **(headers or {})}
+            if http_client is not None and hasattr(http_client, "stream"):
+                async with http_client.stream("GET", url, headers=req_headers) as resp:
+                    async for chunk in resp.aiter_bytes():
+                        _feed_chunk(chunk)
+            else:
+                import httpx
+                async with httpx.AsyncClient(timeout=30) as client:
+                    async with client.stream("GET", url, headers=req_headers) as resp:
+                        async for chunk in resp.aiter_bytes():
+                            _feed_chunk(chunk)
+        elif isinstance(url_or_stream, (bytes, bytearray, memoryview)):
+            view = memoryview(url_or_stream)
+            for i in range(0, len(view), 65536):
+                _feed_chunk(bytes(view[i : i + 65536]))
+        elif hasattr(url_or_stream, "__aiter__"):
+            async for chunk in url_or_stream:
+                _feed_chunk(chunk)
+        elif hasattr(url_or_stream, "__iter__"):
+            for chunk in url_or_stream:
+                _feed_chunk(chunk)
+
+        if decompressor is not None:
+            tail = decompressor.flush()
+            out.extend(tail)
+            if len(out) > limit_decompressed:
+                raise ValueError(
+                    f"GZIP stream exceeded max_decompressed_bytes bomb guard ({len(out)} > {limit_decompressed})"
+                )
+
+        return bytes(out)
 
 
 
