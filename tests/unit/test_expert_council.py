@@ -87,13 +87,13 @@ def _seed_verified_skills_db(repo_root: Path) -> None:
                 ticket_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 domain_template TEXT NOT NULL,
-                workflow_steps_json TEXT NOT NULL,
+                workflow_json TEXT NOT NULL,
                 l_eval INTEGER NOT NULL
             )
             """
         )
         conn.execute(
-            "INSERT INTO skills (ticket_id, name, domain_template, workflow_steps_json, l_eval) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO skills (ticket_id, name, domain_template, workflow_json, l_eval) VALUES (?, ?, ?, ?, ?)",
             (
                 "ADS-AUDIT-001",
                 "cortexa_ads_auditor_beacon_quarantine_and_dedup",

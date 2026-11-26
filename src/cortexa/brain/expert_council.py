@@ -179,8 +179,10 @@ class LocalSkillsKnowledgeProvider:
 
         try:
             with sqlite3.connect(str(db_path)) as conn:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
+                wf_col = "workflow_json" if "workflow_json" in cols else "workflow_steps_json"
                 rows = conn.execute(
-                    "SELECT id, ticket_id, name, domain_template, workflow_steps_json FROM skills WHERE l_eval = 1 ORDER BY id DESC"
+                    f"SELECT id, ticket_id, name, domain_template, {wf_col} FROM skills WHERE l_eval = 1 ORDER BY id DESC"
                 ).fetchall()
             for row in rows:
                 skill_id, ticket_id, name, dom_tmpl, steps_json = row
@@ -604,7 +606,12 @@ class MultiExpertCouncil:
                 )
                 continue
             first_line = next(
-                (ln.strip() for ln in op.response_text.splitlines() if ln.strip()), ""
+                (
+                    ln.strip()
+                    for ln in op.response_text.splitlines()
+                    if ln.strip() and ln.strip().lower() != "gemini said"
+                ),
+                "",
             )
             if first_line:
                 agreed_points.append(f"{op.role}: {first_line[:220]}")
