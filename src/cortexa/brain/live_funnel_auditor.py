@@ -23,8 +23,10 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, url
 from cortexa.brain.ads_auditor import (
     AdsAuditor,
     AdsTelemetryIngestor,
+    GdprConsentModeV2Auditor,
     GoogleAdsEnhancedAuditor,
     MetaCapiDeduplicationAuditor,
+    MetaEmqScorer,
     classify_telemetry_kind,
     normalize_currency,
     parse_decimal_amount,
@@ -32,6 +34,7 @@ from cortexa.brain.ads_auditor import (
 from cortexa.contracts.models import (
     AdsAuditSummary,
     CapiEvent,
+    ConsentModeV2AuditReport,
     MonetaryAmount,
     NavigationStep,
     TelemetryKind,
@@ -740,6 +743,124 @@ class LiveFunnelAuditor:
                     test_wbraid=test_wbraid,
                     wait_selector=wait_selector,
                     now_ts=now_ts,
+                )
+            finally:
+                await self.close()
+
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+
+        if not in_running_loop:
+            return asyncio.run(_runner())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, _runner()).result()
+
+    async def audit_consent_pre_post_async(
+        self,
+        url: str,
+        *,
+        consent_accept_selector: Optional[str] = None,
+        post_consent_wait_selector: Optional[str] = None,
+    ) -> ConsentModeV2AuditReport:
+        """Capture cookies, window.dataLayer, and tracking beacons BEFORE vs AFTER consent click."""
+        res_filter = FunnelAuditResourceFilter()
+        pre_beacons: List[str] = []
+        post_beacons: List[str] = []
+        phase_state = {"after_click": False}
+
+        browser = await self._provider._ensure_browser()
+        context = await browser.new_context(viewport={"width": 1366, "height": 900})
+        await context.add_init_script(self._provider._build_stealth_init_script())
+        try:
+            page = await context.new_page()
+
+            async def _route_handler(route: Any) -> None:
+                req = route.request
+                if res_filter.should_block(req.url, req.resource_type):
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", _route_handler)
+
+            def _on_request(req: Any) -> None:
+                target_list = post_beacons if phase_state["after_click"] else pre_beacons
+                if len(target_list) < self.max_events:
+                    target_list.append(str(req.url))
+
+            page.on("request", _on_request)
+
+            await page.goto(str(url), wait_until="networkidle", timeout=self.timeout_ms)
+
+            pre_cookie_objs = await context.cookies()
+            pre_cookies = [str(c.get("name", "")) for c in pre_cookie_objs if c.get("name")]
+            pre_datalayer: List[Any] = []
+            try:
+                raw_dl = await page.evaluate(
+                    "() => Array.isArray(window.dataLayer) ? window.dataLayer.slice(0, 64) : []"
+                )
+                if isinstance(raw_dl, list):
+                    pre_datalayer = raw_dl
+            except Exception as exc:
+                _logger.debug("Pre-consent dataLayer evaluation unavailable: %s", exc)
+
+            clicked = False
+            post_cookies: List[str] = []
+            post_datalayer: List[Any] = []
+            if consent_accept_selector:
+                btn = page.locator(consent_accept_selector).first
+                await btn.wait_for(state="visible", timeout=self.timeout_ms)
+                phase_state["after_click"] = True
+                await btn.click()
+                clicked = True
+                if post_consent_wait_selector:
+                    await page.locator(post_consent_wait_selector).first.wait_for(
+                        state="attached", timeout=self.timeout_ms
+                    )
+                await page.wait_for_load_state("networkidle", timeout=self.timeout_ms)
+
+                post_cookie_objs = await context.cookies()
+                post_cookies = [str(c.get("name", "")) for c in post_cookie_objs if c.get("name")]
+                try:
+                    raw_post_dl = await page.evaluate(
+                        "() => Array.isArray(window.dataLayer) ? window.dataLayer.slice(0, 128) : []"
+                    )
+                    if isinstance(raw_post_dl, list):
+                        post_datalayer = raw_post_dl
+                except Exception as exc:
+                    _logger.debug("Post-consent dataLayer evaluation unavailable: %s", exc)
+        finally:
+            await context.close()
+
+        return GdprConsentModeV2Auditor().audit(
+            pre_cookies=pre_cookies,
+            pre_beacon_urls=pre_beacons,
+            pre_datalayer=pre_datalayer,
+            post_cookies=post_cookies,
+            post_beacon_urls=post_beacons,
+            post_datalayer=post_datalayer,
+            consent_button_clicked=clicked,
+        )
+
+    def audit_consent_pre_post(
+        self,
+        url: str,
+        *,
+        consent_accept_selector: Optional[str] = None,
+        post_consent_wait_selector: Optional[str] = None,
+    ) -> ConsentModeV2AuditReport:
+        """Synchronous entrypoint for GDPR Consent Mode v2 pre/post cookie & beacon audit."""
+
+        async def _runner() -> ConsentModeV2AuditReport:
+            try:
+                return await self.audit_consent_pre_post_async(
+                    url,
+                    consent_accept_selector=consent_accept_selector,
+                    post_consent_wait_selector=post_consent_wait_selector,
                 )
             finally:
                 await self.close()

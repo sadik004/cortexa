@@ -20,8 +20,13 @@ from urllib.parse import parse_qs, urlparse
 from cortexa.contracts.models import (
     AdsAuditSummary,
     CapiEvent,
+    ConsentAuditSeverity,
+    ConsentModeV2AuditReport,
+    ConsentPhaseSnapshot,
     DeduplicationAuditReport,
+    EmqGrade,
     GoogleAdsEnhancedAuditReport,
+    MetaEmqScoreReport,
     MonetaryAmount,
     NavigationStep,
     QuarantineReason,
@@ -694,4 +699,427 @@ class AdsAuditor:
             deduplication=dedup_report,
             google_ads=google_report,
             audited_at_ts=float(now_ts),
+        )
+
+    def score_meta_emq(
+        self,
+        user_data: Mapping[str, Any],
+        *,
+        event_name: str = "Purchase",
+    ) -> MetaEmqScoreReport:
+        """Compute weighted Meta Event Match Quality (0.0-10.0) in Decimal."""
+        return MetaEmqScorer().score(user_data, event_name=event_name)
+
+    def audit_gdpr_consent(
+        self,
+        *,
+        pre_cookies: Sequence[str],
+        pre_beacon_urls: Sequence[str],
+        pre_datalayer: Sequence[Any] = (),
+        post_cookies: Sequence[str] = (),
+        post_beacon_urls: Sequence[str] = (),
+        post_datalayer: Sequence[Any] = (),
+        consent_button_clicked: bool = False,
+    ) -> ConsentModeV2AuditReport:
+        """Run deterministic GDPR Consent Mode v2 pre-consent vs post-consent audit."""
+        return GdprConsentModeV2Auditor().audit(
+            pre_cookies=pre_cookies,
+            pre_beacon_urls=pre_beacon_urls,
+            pre_datalayer=pre_datalayer,
+            post_cookies=post_cookies,
+            post_beacon_urls=post_beacon_urls,
+            post_datalayer=post_datalayer,
+            consent_button_clicked=consent_button_clicked,
+        )
+
+
+_EMQ_PARAMETER_WEIGHTS: Dict[str, Decimal] = {
+    "em": Decimal("2.5"),
+    "ph": Decimal("2.0"),
+    "fbc": Decimal("1.5"),
+    "fbp": Decimal("1.2"),
+    "external_id": Decimal("0.9"),
+    "fn": Decimal("0.4"),
+    "ln": Decimal("0.4"),
+    "zp": Decimal("0.3"),
+    "client_ip_address": Decimal("0.4"),
+    "client_user_agent": Decimal("0.4"),
+}
+
+_EMQ_HASHED_FIELDS: frozenset[str] = frozenset({"em", "ph", "fn", "ln", "zp"})
+_EMQ_HIGH_IMPACT_FIELDS: Tuple[str, ...] = ("em", "ph", "fbc", "fbp", "external_id")
+_EMQ_KEY_ALIASES: Dict[str, str] = {
+    "em": "em",
+    "sha256_email_address": "em",
+    "email": "em",
+    "ph": "ph",
+    "sha256_phone_number": "ph",
+    "phone": "ph",
+    "phone_number": "ph",
+    "fbc": "fbc",
+    "fbp": "fbp",
+    "external_id": "external_id",
+    "fn": "fn",
+    "first_name": "fn",
+    "ln": "ln",
+    "last_name": "ln",
+    "zp": "zp",
+    "zip": "zp",
+    "postal_code": "zp",
+    "client_ip_address": "client_ip_address",
+    "ip": "client_ip_address",
+    "client_user_agent": "client_user_agent",
+    "ua": "client_user_agent",
+}
+_CONVERSION_TARGET_EVENTS: frozenset[str] = frozenset(
+    {"purchase", "lead", "completeregistration", "initiatecheckout"}
+)
+
+
+class MetaEmqScorer:
+    """Deterministic weighted Meta Event Match Quality (EMQ 0.0-10.0) scorer in Decimal.
+
+    Heaviest weights on SHA-256 `em` (2.5) and `ph` (2.0), followed by `fbc` (1.5),
+    `fbp` (1.2), `external_id` (0.9), `fn`/`ln`/`zp` (0.4/0.4/0.3), and
+    `client_ip_address`/`client_user_agent` (0.4/0.4), summing strictly to 10.0.
+    """
+
+    FAIL_THRESHOLD = Decimal("6.0")
+    PASS_THRESHOLD = Decimal("8.0")
+    MAX_SCORE = Decimal("10.0")
+
+    def score(
+        self,
+        user_data: Mapping[str, Any],
+        *,
+        event_name: str = "Purchase",
+    ) -> MetaEmqScoreReport:
+        normalized: Dict[str, List[str]] = {}
+        for raw_key, raw_val in user_data.items():
+            canonical = _EMQ_KEY_ALIASES.get(str(raw_key).strip().lower())
+            if canonical is None or raw_val is None:
+                continue
+            vals = raw_val if isinstance(raw_val, (list, tuple, set)) else [raw_val]
+            bucket = normalized.setdefault(canonical, [])
+            for item in vals:
+                cleaned = str(item).strip()
+                if cleaned:
+                    bucket.append(cleaned)
+
+        total_score = Decimal("0.0")
+        matched: List[str] = []
+        awarded: List[Tuple[str, str]] = []
+        unhashed_pii: List[str] = []
+        invalid_hashes: List[str] = []
+        findings: List[str] = []
+
+        for param, weight in _EMQ_PARAMETER_WEIGHTS.items():
+            values = normalized.get(param, [])
+            if not values:
+                continue
+
+            if param in _EMQ_HASHED_FIELDS:
+                has_valid_hash = False
+                for v in values:
+                    if _SHA256_HEX_RE.match(v):
+                        has_valid_hash = True
+                    elif (
+                        param in {"em", "ph"}
+                        and (_EMAIL_PLAINTEXT_RE.match(v) or _PHONE_PLAINTEXT_RE.match(v))
+                    ):
+                        if param not in unhashed_pii:
+                            unhashed_pii.append(param)
+                    else:
+                        if param not in invalid_hashes:
+                            invalid_hashes.append(param)
+
+                if has_valid_hash:
+                    total_score += weight
+                    matched.append(param)
+                    awarded.append((param, str(weight)))
+            else:
+                total_score += weight
+                matched.append(param)
+                awarded.append((param, str(weight)))
+
+        quantized = min(total_score, self.MAX_SCORE).quantize(Decimal("0.1"))
+        if quantized < self.FAIL_THRESHOLD:
+            grade = EmqGrade.FAIL
+        elif quantized < self.PASS_THRESHOLD:
+            grade = EmqGrade.WARN
+        else:
+            grade = EmqGrade.PASS
+
+        matched_set = set(matched)
+        missing_high_impact = tuple(
+            p for p in _EMQ_HIGH_IMPACT_FIELDS if p not in matched_set
+        )
+
+        if unhashed_pii:
+            findings.append(
+                f"[CRITICAL] Unhashed plaintext PII in Meta user_data ({', '.join(unhashed_pii)}): "
+                "must be lowercase SHA-256 hex (0.0 EMQ credit awarded)."
+            )
+        if invalid_hashes:
+            findings.append(
+                f"[WARN] Malformed non-SHA256 hash values in Meta user_data ({', '.join(invalid_hashes)})."
+            )
+        if grade == EmqGrade.FAIL:
+            findings.append(
+                f"[FAIL] Meta EMQ score {quantized}/10.0 on '{event_name}' is below 6.0 threshold."
+            )
+        elif grade == EmqGrade.WARN:
+            findings.append(
+                f"[WARN] Meta EMQ score {quantized}/10.0 on '{event_name}' is below 8.0 target."
+            )
+        if event_name.strip().lower() in _CONVERSION_TARGET_EVENTS and quantized < self.PASS_THRESHOLD:
+            findings.append(
+                f"[ACTION] '{event_name}' requires EMQ >= 8.0; add missing high-impact keys: "
+                f"{', '.join(missing_high_impact) if missing_high_impact else 'improve hash quality'}."
+            )
+
+        return MetaEmqScoreReport(
+            event_name=str(event_name),
+            score=quantized,
+            max_score=self.MAX_SCORE,
+            grade=grade,
+            matched_parameters=tuple(matched),
+            missing_high_impact_parameters=missing_high_impact,
+            unhashed_pii_fields=tuple(unhashed_pii),
+            invalid_hash_fields=tuple(invalid_hashes),
+            parameter_weights_awarded=tuple(sorted(awarded)),
+            findings=tuple(findings),
+        )
+
+
+_MARKETING_COOKIE_EXACT: frozenset[str] = frozenset(
+    {"_fbp", "_fbc", "_ga", "_gid", "_gcl_aw", "_gcl_gb", "_gcl_dc", "_ttp", "_tt_enable_cookie"}
+)
+_MARKETING_COOKIE_PREFIXES: Tuple[str, ...] = ("_ga_", "_gcl_")
+
+_CONSENT_TRACKING_HOSTS: Tuple[str, ...] = (
+    "facebook.com",
+    "google-analytics.com",
+    "analytics.google.com",
+    "googleadservices.com",
+    "analytics.tiktok.com",
+)
+_CONSENT_TRACKING_PATHS: Tuple[str, ...] = (
+    "/tr",
+    "/g/collect",
+    "/pagead/conversion",
+    "/pagead/1p-conversion",
+    "/tiktok/track",
+)
+_CONSENT_V2_KEYS: frozenset[str] = frozenset(
+    {"ad_storage", "analytics_storage", "ad_user_data", "ad_personalization"}
+)
+
+
+class GdprConsentModeV2Auditor:
+    """Forensic GDPR Consent Mode v2 pre-consent vs post-consent compliance auditor."""
+
+    @staticmethod
+    def is_marketing_cookie(name: str) -> bool:
+        clean = str(name).strip().lower()
+        if clean in _MARKETING_COOKIE_EXACT:
+            return True
+        return any(clean.startswith(prefix) for prefix in _MARKETING_COOKIE_PREFIXES)
+
+    @staticmethod
+    def is_tracking_beacon_url(url: str) -> bool:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if any(host == h or host.endswith(f".{h}") for h in _CONSENT_TRACKING_HOSTS):
+            return True
+        return any(path == p or path.startswith(f"{p}/") for p in _CONSENT_TRACKING_PATHS)
+
+    @staticmethod
+    def extract_gcs_gcd(beacon_urls: Sequence[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        gcs_seen: List[str] = []
+        gcd_seen: List[str] = []
+        for url in beacon_urls:
+            q = parse_qs(urlparse(str(url or "")).query, keep_blank_values=False)
+            for val in q.get("gcs", ()):
+                if val and val not in gcs_seen:
+                    gcs_seen.append(val)
+            for val in q.get("gcd", ()):
+                if val and val not in gcd_seen:
+                    gcd_seen.append(val)
+        return tuple(gcs_seen), tuple(gcd_seen)
+
+    @staticmethod
+    def extract_datalayer_consent(
+        datalayer: Sequence[Any],
+    ) -> Tuple[Tuple[Tuple[str, str], ...], Tuple[Tuple[str, str], ...]]:
+        defaults: Dict[str, str] = {}
+        updates: Dict[str, str] = {}
+        for entry in datalayer:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                cmd = str(entry[0]).strip().lower()
+                action = str(entry[1]).strip().lower()
+                payload = entry[2]
+                if cmd == "consent" and isinstance(payload, Mapping):
+                    target = defaults if action == "default" else updates if action == "update" else None
+                    if target is not None:
+                        for k, v in payload.items():
+                            kl = str(k).strip().lower()
+                            if kl in _CONSENT_V2_KEYS:
+                                target[kl] = str(v).strip().lower()
+            elif isinstance(entry, Mapping):
+                cmd = str(entry.get("0", "")).strip().lower()
+                action = str(entry.get("1", "")).strip().lower()
+                payload = entry.get("2")
+                if cmd == "consent" and isinstance(payload, Mapping):
+                    target = defaults if action == "default" else updates if action == "update" else None
+                    if target is not None:
+                        for k, v in payload.items():
+                            kl = str(k).strip().lower()
+                            if kl in _CONSENT_V2_KEYS:
+                                target[kl] = str(v).strip().lower()
+                else:
+                    ev_name = str(entry.get("event", "")).strip().lower()
+                    if "consent" in ev_name:
+                        target = defaults if "default" in ev_name else updates
+                        for k, v in entry.items():
+                            kl = str(k).strip().lower()
+                            if kl in _CONSENT_V2_KEYS:
+                                target[kl] = str(v).strip().lower()
+        return tuple(sorted(defaults.items())), tuple(sorted(updates.items()))
+
+    @classmethod
+    def _is_cookieless_denied_google_ping(
+        cls, url: str, default_state: Mapping[str, str]
+    ) -> bool:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        is_google = (
+            "google-analytics.com" in host
+            or "analytics.google.com" in host
+            or path == "/g/collect"
+        )
+        if not is_google:
+            return False
+        q = parse_qs(parsed.query, keep_blank_values=False)
+        gcs_vals = q.get("gcs", [])
+        return "G100" in gcs_vals and default_state.get("ad_storage") == "denied"
+
+    def _build_snapshot(
+        self,
+        phase: str,
+        cookies: Sequence[str],
+        beacon_urls: Sequence[str],
+        datalayer: Sequence[Any],
+    ) -> ConsentPhaseSnapshot:
+        unique_cookies = tuple(sorted({str(c).strip() for c in cookies if str(c).strip()}))
+        marketing_cookies = tuple(c for c in unique_cookies if self.is_marketing_cookie(c))
+        beacons = tuple(
+            str(u) for u in beacon_urls if self.is_tracking_beacon_url(str(u))
+        )
+        gcs_vals, gcd_vals = self.extract_gcs_gcd(beacons)
+        defaults, updates = self.extract_datalayer_consent(datalayer)
+        return ConsentPhaseSnapshot(
+            phase=phase,
+            cookies=unique_cookies,
+            marketing_cookies=marketing_cookies,
+            tracking_beacons=beacons,
+            gcs_values=gcs_vals,
+            gcd_values=gcd_vals,
+            consent_default_state=defaults,
+            consent_update_state=updates,
+        )
+
+    def audit(
+        self,
+        *,
+        pre_cookies: Sequence[str],
+        pre_beacon_urls: Sequence[str],
+        pre_datalayer: Sequence[Any] = (),
+        post_cookies: Sequence[str] = (),
+        post_beacon_urls: Sequence[str] = (),
+        post_datalayer: Sequence[Any] = (),
+        consent_button_clicked: bool = False,
+    ) -> ConsentModeV2AuditReport:
+        pre_snap = self._build_snapshot("pre_consent", pre_cookies, pre_beacon_urls, pre_datalayer)
+        post_snap = (
+            self._build_snapshot("post_consent", post_cookies, post_beacon_urls, post_datalayer)
+            if consent_button_clicked or post_cookies or post_beacon_urls or post_datalayer
+            else None
+        )
+
+        default_map = dict(pre_snap.consent_default_state)
+        illegal_cookies = pre_snap.marketing_cookies
+        illegal_beacons = tuple(
+            u
+            for u in pre_snap.tracking_beacons
+            if not self._is_cookieless_denied_google_ping(u, default_map)
+        )
+
+        consent_v2_detected = bool(
+            pre_snap.consent_default_state
+            or pre_snap.gcs_values
+            or pre_snap.gcd_values
+            or (
+                post_snap is not None
+                and (
+                    post_snap.consent_update_state
+                    or post_snap.gcs_values
+                    or post_snap.gcd_values
+                )
+            )
+        )
+
+        post_activated = False
+        if post_snap is not None:
+            post_update_map = dict(post_snap.consent_update_state)
+            post_activated = bool(
+                post_snap.tracking_beacons
+                or post_snap.marketing_cookies
+                or any(v == "granted" for v in post_update_map.values())
+            )
+
+        findings: List[str] = []
+        if illegal_cookies:
+            findings.append(
+                f"[CRITICAL] Marketing/tracking cookies set BEFORE user consent: {', '.join(illegal_cookies)}."
+            )
+        if illegal_beacons:
+            findings.append(
+                f"[CRITICAL] {len(illegal_beacons)} tracking beacon(s) fired BEFORE user consent."
+            )
+        if not consent_v2_detected:
+            findings.append(
+                "[WARN] No Google Consent Mode v2 signals (dataLayer consent default/update or gcs/gcd) detected."
+            )
+        if consent_button_clicked and not post_activated:
+            findings.append(
+                "[WARN] Consent banner accepted, but no post-consent tracking beacons or consent update signals fired."
+            )
+
+        if illegal_cookies or illegal_beacons:
+            severity = ConsentAuditSeverity.CRITICAL
+            passed = False
+        elif not consent_v2_detected or (consent_button_clicked and not post_activated):
+            severity = ConsentAuditSeverity.WARN
+            passed = False
+        else:
+            severity = ConsentAuditSeverity.PASS
+            passed = True
+            findings.append(
+                "[PASS] Zero pre-consent tracking leaks; Consent Mode v2 gated cleanly until user acceptance."
+            )
+
+        return ConsentModeV2AuditReport(
+            pre_consent=pre_snap,
+            post_consent=post_snap,
+            consent_button_clicked=bool(consent_button_clicked),
+            consent_mode_v2_detected=consent_v2_detected,
+            pre_consent_illegal_cookies=illegal_cookies,
+            pre_consent_illegal_beacons=illegal_beacons,
+            post_consent_tracking_activated=post_activated,
+            severity=severity,
+            findings=tuple(findings),
+            passed=passed,
         )

@@ -522,3 +522,114 @@ class AuthResolutionResult:
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
+
+class ConsentAuditSeverity(str, Enum):
+    """GDPR Consent Mode v2 compliance verdict severity."""
+
+    PASS = "PASS"
+    WARN = "WARN"
+    CRITICAL = "CRITICAL"
+
+
+class EmqGrade(str, Enum):
+    """Meta Event Match Quality (EMQ 0.0-10.0) grading tier."""
+
+    PASS = "PASS"
+    WARN = "WARN"
+    FAIL = "FAIL"
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentPhaseSnapshot:
+    """Observed cookies, tracking beacons, and dataLayer consent signals in a single phase."""
+
+    phase: str
+    cookies: Tuple[str, ...]
+    marketing_cookies: Tuple[str, ...]
+    tracking_beacons: Tuple[str, ...]
+    gcs_values: Tuple[str, ...] = ()
+    gcd_values: Tuple[str, ...] = ()
+    consent_default_state: Tuple[Tuple[str, str], ...] = ()
+    consent_update_state: Tuple[Tuple[str, str], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "cookies": list(self.cookies),
+            "marketing_cookies": list(self.marketing_cookies),
+            "tracking_beacons": list(self.tracking_beacons),
+            "gcs_values": list(self.gcs_values),
+            "gcd_values": list(self.gcd_values),
+            "consent_default_state": dict(self.consent_default_state),
+            "consent_update_state": dict(self.consent_update_state),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentModeV2AuditReport:
+    """Pre-consent vs post-consent GDPR Consent Mode v2 forensic audit report."""
+
+    pre_consent: ConsentPhaseSnapshot
+    post_consent: Optional[ConsentPhaseSnapshot]
+    consent_button_clicked: bool
+    consent_mode_v2_detected: bool
+    pre_consent_illegal_cookies: Tuple[str, ...]
+    pre_consent_illegal_beacons: Tuple[str, ...]
+    post_consent_tracking_activated: bool
+    severity: ConsentAuditSeverity
+    findings: Tuple[str, ...]
+    passed: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pre_consent": self.pre_consent.to_dict(),
+            "post_consent": self.post_consent.to_dict() if self.post_consent is not None else None,
+            "consent_button_clicked": self.consent_button_clicked,
+            "consent_mode_v2_detected": self.consent_mode_v2_detected,
+            "pre_consent_illegal_cookies": list(self.pre_consent_illegal_cookies),
+            "pre_consent_illegal_beacons": list(self.pre_consent_illegal_beacons),
+            "post_consent_tracking_activated": self.post_consent_tracking_activated,
+            "severity": self.severity.value,
+            "findings": list(self.findings),
+            "passed": self.passed,
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class MetaEmqScoreReport:
+    """Weighted deterministic Meta Event Match Quality (EMQ 0.0-10.0) report in Decimal."""
+
+    event_name: str
+    score: Decimal
+    max_score: Decimal
+    grade: EmqGrade
+    matched_parameters: Tuple[str, ...]
+    missing_high_impact_parameters: Tuple[str, ...]
+    unhashed_pii_fields: Tuple[str, ...]
+    invalid_hash_fields: Tuple[str, ...]
+    parameter_weights_awarded: Tuple[Tuple[str, str], ...]
+    findings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "event_name": self.event_name,
+            "score": str(self.score),
+            "max_score": str(self.max_score),
+            "grade": self.grade.value,
+            "matched_parameters": list(self.matched_parameters),
+            "missing_high_impact_parameters": list(self.missing_high_impact_parameters),
+            "unhashed_pii_fields": list(self.unhashed_pii_fields),
+            "invalid_hash_fields": list(self.invalid_hash_fields),
+            "parameter_weights_awarded": dict(self.parameter_weights_awarded),
+            "findings": list(self.findings),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
