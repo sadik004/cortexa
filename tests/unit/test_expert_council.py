@@ -227,6 +227,22 @@ def test_mcp_server_consult_expert_council_tool_dispatch(tmp_path: Path) -> None
     assert "cortexa_ads_auditor_beacon_quarantine_and_dedup" in body["opinions"][0]["response_text"]
 
 
+def test_gemini_web_tutor_provider_headless_default_and_mcp_schema(tmp_path: Path) -> None:
+    from cortexa.brain.expert_council import GeminiWebTutorProvider
+
+    default_provider = GeminiWebTutorProvider(tmp_path)
+    assert default_provider.headless is False
+
+    headless_provider = GeminiWebTutorProvider(tmp_path, headless=True)
+    assert headless_provider.headless is True
+
+    tools_by_name = {t["name"]: t for t in CortexaMCPServer.list_tools()}
+    council_schema = tools_by_name["consult_expert_council"]["inputSchema"]["properties"]
+    assert "headless" in council_schema
+    assert council_schema["headless"]["type"] == "boolean"
+    assert council_schema["headless"]["default"] is False
+
+
 def test_arch_gate_clean_for_m3_expert_council_files() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     gate = ArchitectureAndAntiGamingGate(repo_root / "src" / "cortexa")

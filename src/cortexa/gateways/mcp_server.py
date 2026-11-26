@@ -481,6 +481,7 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "use_notebooklm": {"type": "boolean", "default": False},
                 "use_gemini_api": {"type": "boolean", "default": True},
                 "use_gemini_web": {"type": "boolean", "default": False},
+                "headless": {"type": "boolean", "default": False},
                 "repo_root": {"type": "string"},
             },
             "required": ["question"],
@@ -980,7 +981,12 @@ class CortexaMCPServer:
             if bool(args.get("use_gemini_api", True)):
                 providers.append(GeminiAPIExpertProvider())
             if bool(args.get("use_gemini_web", False)):
-                providers.append(GeminiWebTutorProvider(repo_root))
+                providers.append(
+                    GeminiWebTutorProvider(
+                        repo_root,
+                        headless=bool(args.get("headless", False)),
+                    )
+                )
             council = MultiExpertCouncil(providers)
             verdict = council.consult(question, domain=domain)
             return self._text_result(verdict.to_dict())

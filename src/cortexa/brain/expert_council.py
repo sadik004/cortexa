@@ -344,6 +344,7 @@ class GeminiWebTutorProvider:
         target_url: str = "https://gemini.google.com/app",
         expert_id: str = "gemini_web_tutor",
         role: str = "Gemini Web Strategic Tutor & Red-Team Critic",
+        headless: bool = False,
         response_timeout_ms: int = 90_000,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
@@ -352,6 +353,7 @@ class GeminiWebTutorProvider:
         self.expert_id = expert_id
         self.role = role
         self.source_backend = "gemini_web_cdp"
+        self.headless = bool(headless)
         self.response_timeout_ms = int(response_timeout_ms)
 
     def query(
@@ -384,7 +386,7 @@ class GeminiWebTutorProvider:
                 self.repo_root,
                 chrome_profile_dir=self.chrome_profile_dir,
                 target_url=self.target_url,
-                headless=True,
+                headless=self.headless,
                 response_timeout_ms=self.response_timeout_ms,
             ) as bridge:
                 reply = bridge.chat_turn(prompt, new_thread=True)
