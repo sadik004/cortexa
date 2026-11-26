@@ -440,6 +440,23 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["webhook_url", "payload"],
         },
     },
+    {
+        "name": "audit_live_funnel",
+        "description": "Launches stealth Playwright traversal on a live funnel URL, sniffs Meta Pixel/GA4/Google Ads beacons and cookies without blocking trackers, and returns a forensic AdsAuditSummary + client-ready Markdown report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "extra_step_urls": {"type": "array", "items": {"type": "string"}},
+                "inject_test_click_ids": {"type": "boolean", "default": True},
+                "test_gclid": {"type": "string", "default": "CORTEXA_TEST_GCLID"},
+                "test_fbclid": {"type": "string", "default": "CORTEXA_TEST_FBCLID"},
+                "test_wbraid": {"type": "string"},
+                "timeout_ms": {"type": "number", "default": 15000.0},
+            },
+            "required": ["url"],
+        },
+    },
 ]
 
 
@@ -892,13 +909,37 @@ class CortexaMCPServer:
                 }
             )
 
+        if name == "audit_live_funnel":
+            from cortexa.brain.live_funnel_auditor import LiveFunnelAuditor
+
+            url = str(args.get("url", "")).strip()
+            if not url.startswith(("http://", "https://")):
+                raise ValueError(f"Invalid url for audit_live_funnel: {url!r}")
+            extra_urls = [str(u) for u in (args.get("extra_step_urls") or []) if str(u).strip()]
+            inject_ids = bool(args.get("inject_test_click_ids", True))
+            timeout_ms = float(args.get("timeout_ms", 15_000.0))
+            auditor = LiveFunnelAuditor(headless=True, timeout_ms=timeout_ms)
+            result = auditor.audit_funnel(
+                url,
+                extra_step_urls=extra_urls,
+                inject_test_click_ids=inject_ids,
+                test_gclid=str(args.get("test_gclid", "CORTEXA_TEST_GCLID")),
+                test_fbclid=str(args.get("test_fbclid", "CORTEXA_TEST_FBCLID")),
+                test_wbraid=(str(args["test_wbraid"]) if args.get("test_wbraid") else None),
+            )
+            return self._text_result(result.to_dict())
+
         raise KeyError(name)
 
-    def handle_jsonrpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def handle_jsonrpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         # [AI_SLOT_START: HANDLE_MCP_JSONRPC20_REQUEST]
         req_id = request.get("id")
         method = str(request.get("method", ""))
         params = request.get("params") or {}
+
+        # Per JSON-RPC 2.0 / MCP spec, notifications (no id) must not receive a response.
+        if "id" not in request and method.startswith("notifications/"):
+            return None
 
         if method == "initialize":
             return {
@@ -953,16 +994,24 @@ def main() -> None:
     import sys
 
     srv = CortexaMCPServer()
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = srv.handle_jsonrpc(req)
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+    try:
+        for line in sys.stdin:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
+                sys.stdout.flush()
+                continue
+            resp = srv.handle_jsonrpc(req)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+    finally:
+        srv.close()
+
+
+if __name__ == "__main__":
+    main()
