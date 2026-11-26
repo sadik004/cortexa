@@ -30,6 +30,7 @@ from cortexa.contracts.exceptions import CortexaError
 _logger = logging.getLogger(__name__)
 
 DEFAULT_CDP_PREFERRED_PORT = 9224
+DEFAULT_DESKTOP_LAUNCHER_URL = "http://127.0.0.1:9229"
 HUB_STATE_FILENAME = ".cortexa_cdp_hub.json"
 HUB_LOCK_FILENAME = ".cortexa_cdp_hub.lock"
 _CDP_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -248,6 +249,7 @@ class SharedChromeCDPHub:
         headless: bool = True,
         startup_timeout_s: float = 20.0,
         chrome_executable: Optional[Path] = None,
+        desktop_launcher_url: str = DEFAULT_DESKTOP_LAUNCHER_URL,
     ) -> None:
         self.profile_dir = validate_profile_dir(profile_dir)
         self.preferred_port = int(preferred_port)
@@ -255,6 +257,7 @@ class SharedChromeCDPHub:
         self.headless = bool(headless)
         self.startup_timeout_s = max(2.0, float(startup_timeout_s))
         self._chrome_executable = chrome_executable
+        self.desktop_launcher_url = validate_cdp_url(desktop_launcher_url)
         self._state_file = self.profile_dir / HUB_STATE_FILENAME
         self._lock_file = self.profile_dir / HUB_LOCK_FILENAME
         self._wait_evt = threading.Event()
@@ -296,6 +299,79 @@ class SharedChromeCDPHub:
         tmp_path.write_text(json.dumps(endpoint.to_dict(), indent=2), encoding="utf-8")
         os.replace(tmp_path, self._state_file)
 
+    def _try_desktop_launcher(self) -> Optional[CDPHubEndpoint]:
+        """Try launching interactive desktop Chrome via the local desktop launcher daemon."""
+        preferred_cdp_url = f"http://127.0.0.1:{self.preferred_port}"
+        if probe_cdp_version(preferred_cdp_url, timeout_s=0.5) is not None:
+            return None
+
+        launch_url = f"{self.desktop_launcher_url}/launch-chrome"
+        req = urllib.request.Request(
+            launch_url,
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "CortexaCDPHub/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if int(resp.status) != 200:
+                    _logger.debug(
+                        "Desktop Chrome launcher returned HTTP %s from %s",
+                        resp.status,
+                        launch_url,
+                    )
+                    return None
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            _logger.debug("Desktop Chrome launcher unreachable at %s: %s", launch_url, exc)
+            return None
+
+        if not isinstance(payload, dict) or not payload.get("cdp_url"):
+            _logger.debug("Desktop Chrome launcher returned invalid payload: %r", payload)
+            return None
+
+        try:
+            cdp_url = validate_cdp_url(str(payload["cdp_url"]))
+        except Exception as exc:
+            _logger.debug("Desktop Chrome launcher returned unsafe cdp_url: %s", exc)
+            return None
+
+        parsed = urlparse(cdp_url)
+        port = int(parsed.port or self.preferred_port)
+        pid = int(payload.get("pid", 0) or 0)
+
+        deadline = time.monotonic() + self.startup_timeout_s
+        version_info: Optional[Dict[str, Any]] = None
+        while time.monotonic() < deadline:
+            version_info = probe_cdp_version(cdp_url, timeout_s=0.6)
+            if version_info is not None:
+                break
+            self._wait_evt.wait(0.1)
+
+        if version_info is None:
+            _logger.debug(
+                "Timed out waiting %.1fs for desktop-launched Chrome CDP endpoint %s",
+                self.startup_timeout_s,
+                cdp_url,
+            )
+            return None
+
+        endpoint = CDPHubEndpoint(
+            cdp_url=cdp_url,
+            port=port,
+            pid=pid,
+            profile_dir=str(self.profile_dir),
+            headless=self.headless,
+            browser_version=str(version_info.get("Browser", "")),
+            ws_debugger_url=str(version_info.get("webSocketDebuggerUrl", "")),
+            started_at=time.time(),
+        )
+        self._write_state_atomic(endpoint)
+        return endpoint
+
     def ensure_running(self, *, initial_url: str = "about:blank") -> CDPHubEndpoint:
         """Return existing live Chrome CDP Hub endpoint or start a single persistent Chrome instance."""
         existing = discover_running_hub(self.profile_dir)
@@ -308,6 +384,11 @@ class SharedChromeCDPHub:
             existing = discover_running_hub(self.profile_dir)
             if existing is not None:
                 return existing
+
+            if not self.headless:
+                desktop_endpoint = self._try_desktop_launcher()
+                if desktop_endpoint is not None:
+                    return desktop_endpoint
 
             exe = self._chrome_executable or find_chrome_executable()
             if exe is None or not exe.is_file():

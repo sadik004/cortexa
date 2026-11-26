@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import socket
 import threading
-from typing import Tuple
+from typing import List, Tuple
 
 import pytest
 
@@ -197,3 +198,120 @@ def test_arch_gate_clean_for_m2_chrome_cdp_hub() -> None:
         check_stubs=True,
     )
     assert test_violations == [], f"Test arch_gate violations: {test_violations}"
+
+
+def test_desktop_launcher_integration_and_closed_fallback(tmp_path: Path) -> None:
+    # Reject non-localhost desktop_launcher_url
+    with pytest.raises(CortexaError):
+        SharedChromeCDPHub(
+            tmp_path / "invalid-launcher-profile",
+            headless=False,
+            desktop_launcher_url="http://evil.example.com:9229",
+        )
+
+    launched_event = threading.Event()
+    post_calls: List[str] = []
+
+    class _FakeCDPVersionHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/json/version" and launched_event.is_set():
+                port = self.server.server_address[1]
+                body = json.dumps(
+                    {
+                        "Browser": "Chrome/131.0.0.0",
+                        "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/desktop-test",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(503)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    cdp_server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeCDPVersionHandler)
+    cdp_port = cdp_server.server_address[1]
+    cdp_thread = threading.Thread(target=cdp_server.serve_forever, daemon=True)
+    cdp_thread.start()
+
+    class _DesktopLauncherHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path == "/launch-chrome":
+                content_len = int(self.headers.get("Content-Length", "0") or 0)
+                if content_len > 0:
+                    self.rfile.read(content_len)
+                post_calls.append(self.path)
+                launched_event.set()
+                body = json.dumps(
+                    {
+                        "status": "LAUNCHED",
+                        "cdp_url": f"http://127.0.0.1:{cdp_port}",
+                        "pid": 0,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    launcher_server = ThreadingHTTPServer(("127.0.0.1", 0), _DesktopLauncherHandler)
+    launcher_port = launcher_server.server_address[1]
+    launcher_thread = threading.Thread(target=launcher_server.serve_forever, daemon=True)
+    launcher_thread.start()
+
+    profile_dir = tmp_path / "desktop-launched-profile"
+    preferred_port = find_free_cdp_port(9450, scan_range=50)
+    hub = SharedChromeCDPHub(
+        profile_dir,
+        preferred_port=preferred_port,
+        headless=False,
+        startup_timeout_s=5.0,
+        chrome_executable=tmp_path / "nonexistent-chrome.exe",
+        desktop_launcher_url=f"http://127.0.0.1:{launcher_port}",
+    )
+
+    try:
+        ep = hub.ensure_running()
+        assert post_calls == ["/launch-chrome"]
+        assert ep.cdp_url == f"http://127.0.0.1:{cdp_port}"
+        assert ep.port == cdp_port
+        assert ep.pid == 0
+        assert ep.headless is False
+        assert ep.browser_version == "Chrome/131.0.0.0"
+        assert ep.ws_debugger_url == f"ws://127.0.0.1:{cdp_port}/devtools/browser/desktop-test"
+
+        discovered = discover_running_hub(profile_dir)
+        assert discovered is not None
+        assert discovered.cdp_url == ep.cdp_url
+    finally:
+        hub.shutdown()
+        launcher_server.shutdown()
+        launcher_server.server_close()
+        cdp_server.shutdown()
+        cdp_server.server_close()
+
+    # Verify clean fallback to local Popen path when desktop_launcher_url is closed
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = int(closed_sock.getsockname()[1])
+
+    fallback_hub = SharedChromeCDPHub(
+        tmp_path / "desktop-fallback-profile",
+        preferred_port=find_free_cdp_port(9510, scan_range=50),
+        headless=False,
+        startup_timeout_s=5.0,
+        chrome_executable=tmp_path / "missing-chrome.exe",
+        desktop_launcher_url=f"http://127.0.0.1:{closed_port}",
+    )
+    with pytest.raises(CortexaError, match="No Google Chrome or Chromium executable found"):
+        fallback_hub.ensure_running()
