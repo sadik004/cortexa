@@ -1,0 +1,4 @@
+.aci/
+.env
+.env.*
+!.env.example

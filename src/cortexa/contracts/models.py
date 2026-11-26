@@ -454,3 +454,71 @@ class CurriculumLevel:
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
+
+class AuthResolutionLayer(str, Enum):
+    """4-layer hybrid authentication waterfall states."""
+
+    API_TOKEN = "API_TOKEN"
+    SAVED_BROWSER_SESSION = "SAVED_BROWSER_SESSION"
+    ENV_FORM_LOGIN = "ENV_FORM_LOGIN"
+    HUMAN_INTERVENTION_REQUIRED = "HUMAN_INTERVENTION_REQUIRED"
+    UNAUTHENTICATED = "UNAUTHENTICATED"
+
+
+class AuthChallengeType(str, Enum):
+    """Detected authentication wall or human-verification challenge."""
+
+    NONE = "NONE"
+    TWO_FACTOR_OTP = "TWO_FACTOR_OTP"
+    CAPTCHA = "CAPTCHA"
+    LOGIN_WALL = "LOGIN_WALL"
+    INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthServiceProfile:
+    """Declarative authentication profile for a target service (stores env var NAMES, never raw secrets)."""
+
+    service_name: str
+    login_url: str
+    api_token_env_vars: Tuple[str, ...] = ()
+    username_env_var: str = ""
+    password_env_var: str = ""
+    username_selector: str = "input[type='email'], input[name='email'], input[name='username']"
+    password_selector: str = "input[type='password'], input[name='password']"
+    submit_selector: str = "button[type='submit'], input[type='submit']"
+    authenticated_url_markers: Tuple[str, ...] = ()
+    authenticated_selectors: Tuple[str, ...] = ()
+    login_wall_selectors: Tuple[str, ...] = ("input[type='password']",)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def model_dump(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthResolutionResult:
+    """Sanitized outcome of HybridAuthSessionManager.resolve_auth (zero raw credentials)."""
+
+    service_name: str
+    authenticated: bool
+    layer_used: AuthResolutionLayer
+    challenge_type: AuthChallengeType = AuthChallengeType.NONE
+    requires_human_action: bool = False
+    current_url: str = ""
+    token_env_var: Optional[str] = None
+    token_fingerprint: Optional[str] = None
+    sanitized_message: str = ""
+    warnings: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["layer_used"] = self.layer_used.value
+        d["challenge_type"] = self.challenge_type.value
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
