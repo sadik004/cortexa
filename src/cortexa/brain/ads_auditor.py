@@ -225,19 +225,27 @@ def _decode_body_text(body: str | bytes) -> str:
     return str(body)
 
 
+_MULTIPART_FIELD_RE = re.compile(
+    r'Content-Disposition:\s*form-data;\s*name="([^"]+)"\s*\r?\n\r?\n(.*?)(?=\r?\n--|\Z)',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def _extract_beacon_payload(url: str, content_type: str, body: str | bytes) -> Dict[str, Any]:
-    """Extract query params and optional form/JSON body fields from a tracking beacon."""
+    """Extract query params and optional form/multipart/JSON request body fields from a tracking beacon."""
     parsed = urlparse(url or "")
     params: Dict[str, Any] = {
         k: (v[0] if len(v) == 1 else list(v))
         for k, v in parse_qs(parsed.query, keep_blank_values=False).items()
     }
-    ctype = (content_type or "").split(";", 1)[0].strip().lower()
-    if ctype == "image/gif" or not body:
+    if not body:
+        return params
+    if isinstance(body, bytes) and body.startswith((b"GIF8", b"\x89PNG")):
         return params
 
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
     text = _decode_body_text(body).strip()
-    if not text:
+    if not text or text.startswith("GIF8"):
         return params
 
     if ctype == "application/json" or text.startswith("{"):
@@ -247,6 +255,11 @@ def _extract_beacon_payload(url: str, content_type: str, body: str | bytes) -> D
                 params.update(loaded)
         except json.JSONDecodeError as exc:
             _logger.debug("Non-JSON beacon body on %s: %s", url, exc)
+    elif "Content-Disposition:" in text and "form-data;" in text:
+        for field_name, field_val in _MULTIPART_FIELD_RE.findall(text):
+            clean_val = field_val.strip()
+            if field_name and clean_val:
+                params[field_name] = clean_val
     elif ctype == "application/x-www-form-urlencoded" or "=" in text:
         for k, v in parse_qs(text, keep_blank_values=False).items():
             params[k] = v[0] if len(v) == 1 else list(v)
@@ -747,6 +760,9 @@ _EMQ_PARAMETER_WEIGHTS: Dict[str, Decimal] = {
 }
 
 _EMQ_HASHED_FIELDS: frozenset[str] = frozenset({"em", "ph", "fn", "ln", "zp"})
+_EMQ_UNHASHED_ONLY_FIELDS: frozenset[str] = frozenset(
+    {"fbp", "fbc", "client_ip_address", "client_user_agent"}
+)
 _EMQ_HIGH_IMPACT_FIELDS: Tuple[str, ...] = ("em", "ph", "fbc", "fbp", "external_id")
 _EMQ_KEY_ALIASES: Dict[str, str] = {
     "em": "em",
@@ -811,6 +827,7 @@ class MetaEmqScorer:
         awarded: List[Tuple[str, str]] = []
         unhashed_pii: List[str] = []
         invalid_hashes: List[str] = []
+        hashed_unhashable: List[str] = []
         findings: List[str] = []
 
         for param, weight in _EMQ_PARAMETER_WEIGHTS.items():
@@ -837,6 +854,17 @@ class MetaEmqScorer:
                     total_score += weight
                     matched.append(param)
                     awarded.append((param, str(weight)))
+            elif param in _EMQ_UNHASHED_ONLY_FIELDS:
+                has_valid_raw = any(not _SHA256_HEX_RE.match(v) for v in values)
+                if not has_valid_raw:
+                    if param not in invalid_hashes:
+                        invalid_hashes.append(param)
+                    if param not in hashed_unhashable:
+                        hashed_unhashable.append(param)
+                else:
+                    total_score += weight
+                    matched.append(param)
+                    awarded.append((param, str(weight)))
             else:
                 total_score += weight
                 matched.append(param)
@@ -859,6 +887,11 @@ class MetaEmqScorer:
             findings.append(
                 f"[CRITICAL] Unhashed plaintext PII in Meta user_data ({', '.join(unhashed_pii)}): "
                 "must be lowercase SHA-256 hex (0.0 EMQ credit awarded)."
+            )
+        if hashed_unhashable:
+            findings.append(
+                f"[CRITICAL] Unhashable Meta user_data fields were SHA-256 hashed ({', '.join(hashed_unhashable)}): "
+                "fbp, fbc, client_ip_address, and client_user_agent MUST remain raw/unhashed (0.0 EMQ credit awarded)."
             )
         if invalid_hashes:
             findings.append(
@@ -1080,6 +1113,19 @@ class GdprConsentModeV2Auditor:
                 or any(v == "granted" for v in post_update_map.values())
             )
 
+        sgtm_consent_leak = False
+        for snap in (pre_snap, post_snap):
+            if snap is None:
+                continue
+            has_denied_gcs = any(g.startswith("G10") for g in snap.gcs_values)
+            has_non_google_beacon = any(
+                "facebook.com" in u.lower() or "tiktok.com" in u.lower()
+                for u in snap.tracking_beacons
+            )
+            if has_denied_gcs and has_non_google_beacon:
+                sgtm_consent_leak = True
+                break
+
         findings: List[str] = []
         if illegal_cookies:
             findings.append(
@@ -1088,6 +1134,10 @@ class GdprConsentModeV2Auditor:
         if illegal_beacons:
             findings.append(
                 f"[CRITICAL] {len(illegal_beacons)} tracking beacon(s) fired BEFORE user consent."
+            )
+        if sgtm_consent_leak:
+            findings.append(
+                "[CRITICAL] sGTM/Consent leak: Meta/TikTok tracking beacon fired while Consent Mode gcs indicates ad_storage denied (G100/G101)."
             )
         if not consent_v2_detected:
             findings.append(
@@ -1098,7 +1148,7 @@ class GdprConsentModeV2Auditor:
                 "[WARN] Consent banner accepted, but no post-consent tracking beacons or consent update signals fired."
             )
 
-        if illegal_cookies or illegal_beacons:
+        if illegal_cookies or illegal_beacons or sgtm_consent_leak:
             severity = ConsentAuditSeverity.CRITICAL
             passed = False
         elif not consent_v2_detected or (consent_button_clicked and not post_activated):

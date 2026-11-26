@@ -245,3 +245,69 @@ def test_cookieless_google_consent_mode_v2_ping_not_flagged_critical() -> None:
     assert report.severity == ConsentAuditSeverity.PASS
     assert report.passed is True
     assert report.pre_consent_illegal_beacons == ()
+
+
+def test_meta_sendbeacon_post_formdata_and_unhashed_protection() -> None:
+    """Verify POST sendBeacon FormData/URL-encoded /tr parsing and EMQ rejection of hashed fbp/fbc/ip."""
+    from cortexa.brain.ads_auditor import _extract_beacon_payload
+
+    boundary = "----CortexaFormBoundary7MA4YWxkTrZu0gW"
+    multipart_body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="id"\r\n\r\n999888777666\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="ev"\r\n\r\nPurchase\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="eid"\r\n\r\npur_order_10492\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="cd[value]"\r\n\r\n149.99\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="cd[currency]"\r\n\r\nUSD\r\n'
+        f"--{boundary}--\r\n"
+    )
+    parsed = _extract_beacon_payload(
+        "https://www.facebook.com/tr/",
+        "image/gif",
+        multipart_body,
+    )
+    assert parsed["id"] == "999888777666"
+    assert parsed["ev"] == "Purchase"
+    assert parsed["eid"] == "pur_order_10492"
+    assert parsed["cd[value]"] == "149.99"
+    assert parsed["cd[currency]"] == "USD"
+
+    # Hashing fbp/fbc/client_ip_address MUST award 0.0 credit and flag CRITICAL
+    hashed_unhashable = MetaEmqScorer().score(
+        {
+            "em": _sha256("buyer@example.com"),
+            "ph": _sha256("+15551234567"),
+            "fbc": _sha256("fb.1.1700000000.IwAR_TEST"),
+            "fbp": _sha256("fb.1.1700000000.123456"),
+            "client_ip_address": _sha256("203.0.113.10"),
+        },
+        event_name="Purchase",
+    )
+    assert hashed_unhashable.score == Decimal("4.5")  # only em (2.5) + ph (2.0)
+    assert hashed_unhashable.grade == EmqGrade.FAIL
+    assert "fbc" in hashed_unhashable.invalid_hash_fields
+    assert "fbp" in hashed_unhashable.invalid_hash_fields
+    assert "client_ip_address" in hashed_unhashable.invalid_hash_fields
+    assert any("MUST remain raw/unhashed" in f for f in hashed_unhashable.findings)
+
+
+def test_sgtm_consent_leak_when_gcs_denied_with_meta_beacon() -> None:
+    """Flag CRITICAL when Meta/TikTok fires while Consent Mode gcs indicates ad_storage denied (G100/G101)."""
+    report = GdprConsentModeV2Auditor().audit(
+        pre_cookies=["session_id"],
+        pre_beacon_urls=["https://www.google-analytics.com/g/collect?v=2&gcs=G100"],
+        pre_datalayer=[["consent", "default", {"ad_storage": "denied"}]],
+        post_cookies=["session_id"],
+        post_beacon_urls=[
+            "https://www.google-analytics.com/g/collect?v=2&gcs=G101",
+            "https://www.facebook.com/tr?id=12345&ev=Purchase&eid=pur_1",
+        ],
+        consent_button_clicked=True,
+    )
+    assert report.severity == ConsentAuditSeverity.CRITICAL
+    assert report.passed is False
+    assert any("sGTM/Consent leak" in f for f in report.findings)
