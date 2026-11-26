@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -201,4 +202,165 @@ class SitePlaybookDTO:
 
     def model_dump(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+class TelemetryKind(str, Enum):
+    BEACON = "BEACON"
+    HTML_DOCUMENT = "HTML_DOCUMENT"
+    CAPI_JSON = "CAPI_JSON"
+    OTHER = "OTHER"
+
+
+class QuarantineReason(str, Enum):
+    NONE = "NONE"
+    NON_HTML_OR_UNPARSABLE_JSON = "NON_HTML_OR_UNPARSABLE_JSON"
+    SOFT_BLOCK_DETECTED = "SOFT_BLOCK_DETECTED"
+    SCHEMA_MISMATCH = "SCHEMA_MISMATCH"
+    CURRENCY_PARITY_MISMATCH = "CURRENCY_PARITY_MISMATCH"
+    OVERSIZED_BODY = "OVERSIZED_BODY"
+    QUEUE_OVERFLOW = "QUEUE_OVERFLOW"
+
+
+@dataclass(frozen=True, slots=True)
+class MonetaryAmount:
+    value: Decimal
+    currency: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"value": str(self.value), "currency": self.currency}
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationStep:
+    step_index: int
+    url: str
+    ts: float
+    status_code: Optional[int] = None
+    content_type: Optional[str] = None
+    cookies: Tuple[Tuple[str, str], ...] = ()
+    storage: Tuple[Tuple[str, str], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def model_dump(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryRecord:
+    step_index: int
+    url: str
+    ts: float
+    kind: TelemetryKind
+    status_code: int
+    content_type: str
+    payload: Any = None
+    amount: Optional[MonetaryAmount] = None
+    truncated: bool = False
+    quarantined: bool = False
+    quarantine_reason: QuarantineReason = QuarantineReason.NONE
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["kind"] = self.kind.value
+        d["quarantine_reason"] = self.quarantine_reason.value
+        if self.amount is not None:
+            d["amount"] = self.amount.to_dict()
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class CapiEvent:
+    event_name: str
+    event_time: float
+    event_id: Optional[str] = None
+    amount: Optional[MonetaryAmount] = None
+    source_url: Optional[str] = None
+    pixel_id: Optional[str] = None
+    fbp: Optional[str] = None
+    fbc: Optional[str] = None
+    action_source: str = "website"
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        if self.amount is not None:
+            d["amount"] = self.amount.to_dict()
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class DeduplicationAuditReport:
+    total_events: int
+    unique_events: int
+    duplicate_event_ids: Tuple[str, ...]
+    missing_event_id_count: int
+    currency_mismatches: Tuple[str, ...]
+    totals_by_currency: Dict[str, Decimal]
+    matched_pixel_capi_ids: Tuple[str, ...] = ()
+    unmatched_pixel_ids: Tuple[str, ...] = ()
+    unmatched_capi_ids: Tuple[str, ...] = ()
+    skewed_event_ids: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["totals_by_currency"] = {k: str(v) for k, v in self.totals_by_currency.items()}
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleAdsEnhancedAuditReport:
+    initial_click_ids: Tuple[Tuple[str, str], ...]
+    persisted_click_ids: Tuple[Tuple[str, str], ...]
+    lost_click_ids: Tuple[str, ...]
+    step_survival: Tuple[Tuple[int, Tuple[str, ...]], ...]
+    valid_sha256_fields: Tuple[str, ...]
+    invalid_sha256_fields: Tuple[str, ...]
+    unhashed_pii_leaks: Tuple[str, ...]
+    passed: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def model_dump(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AdsAuditSummary:
+    steps: Tuple[NavigationStep, ...]
+    accepted_records: Tuple[TelemetryRecord, ...]
+    quarantined_records: Tuple[TelemetryRecord, ...]
+    dropped_events_count: int
+    truncated_records_count: int
+    deduplication: DeduplicationAuditReport
+    google_ads: GoogleAdsEnhancedAuditReport
+    audited_at_ts: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "steps": [s.to_dict() for s in self.steps],
+            "accepted_records": [r.to_dict() for r in self.accepted_records],
+            "quarantined_records": [r.to_dict() for r in self.quarantined_records],
+            "dropped_events_count": self.dropped_events_count,
+            "truncated_records_count": self.truncated_records_count,
+            "deduplication": self.deduplication.to_dict(),
+            "google_ads": self.google_ads.to_dict(),
+            "audited_at_ts": self.audited_at_ts,
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
 
