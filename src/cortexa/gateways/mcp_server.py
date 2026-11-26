@@ -487,6 +487,37 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["question"],
         },
     },
+    {
+        "name": "audit_campaign_roas",
+        "description": "HITL read-only exact Decimal Campaign ROAS, Break-Even CPA, MER, AD_FATIGUE, LEARNING_LIMITED, and WASTED_SPEND_BLEED auditor for Meta/Google Ads Insights CSV/JSON rows. Never mutates live ad spend.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "gross_margin": {"type": ["string", "number"]},
+                "rows": {"type": "array", "items": {"type": "object"}},
+                "csv_text": {"type": "string"},
+                "json_text": {"type": "string"},
+                "average_order_value": {"type": ["string", "number"]},
+                "break_even_cpa": {"type": ["string", "number"]},
+                "total_business_revenue": {"type": ["string", "number"]},
+            },
+            "required": ["gross_margin"],
+        },
+    },
+    {
+        "name": "audit_n8n_ghl_automation",
+        "description": "HITL read-only auditor for n8n workflow JSON (hardcoded secrets, retryOnFail, errorTrigger, orphan nodes) and GoHighLevel (GHL) lead/webhook payloads (utm_source/gclid/fbclid attribution, email/phone dedup, optional live HTTP webhook verification).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "n8n_workflow": {"type": ["object", "string"]},
+                "ghl_payloads": {"type": ["array", "object"]},
+                "live_webhook_url": {"type": "string"},
+                "live_webhook_payload": {"type": "object"},
+                "timeout_s": {"type": "number", "default": 10.0},
+            },
+        },
+    },
 ]
 
 
@@ -990,6 +1021,73 @@ class CortexaMCPServer:
             council = MultiExpertCouncil(providers)
             verdict = council.consult(question, domain=domain)
             return self._text_result(verdict.to_dict())
+
+        if name == "audit_campaign_roas":
+            from cortexa.brain.campaign_roas_auditor import CampaignRoasFatigueEngine
+
+            if "gross_margin" not in args or args.get("gross_margin") is None:
+                raise ValueError("audit_campaign_roas requires 'gross_margin' in (0, 1].")
+            engine = CampaignRoasFatigueEngine()
+            if args.get("csv_text") is not None:
+                report = engine.audit_csv(
+                    str(args["csv_text"]),
+                    gross_margin=args["gross_margin"],
+                    average_order_value=args.get("average_order_value"),
+                    break_even_cpa=args.get("break_even_cpa"),
+                    total_business_revenue=args.get("total_business_revenue"),
+                )
+            elif args.get("json_text") is not None:
+                report = engine.audit_json(
+                    str(args["json_text"]),
+                    gross_margin=args["gross_margin"],
+                    average_order_value=args.get("average_order_value"),
+                    break_even_cpa=args.get("break_even_cpa"),
+                    total_business_revenue=args.get("total_business_revenue"),
+                )
+            else:
+                report = engine.audit_rows(
+                    args.get("rows") or [],
+                    gross_margin=args["gross_margin"],
+                    average_order_value=args.get("average_order_value"),
+                    break_even_cpa=args.get("break_even_cpa"),
+                    total_business_revenue=args.get("total_business_revenue"),
+                )
+            return self._text_result(report.to_dict())
+
+        if name == "audit_n8n_ghl_automation":
+            from cortexa.brain.campaign_roas_auditor import GhlWebhookAuditor, N8nWorkflowAuditor
+
+            n8n_workflow = args.get("n8n_workflow")
+            ghl_payloads = args.get("ghl_payloads")
+            live_webhook_url = args.get("live_webhook_url")
+            if n8n_workflow is None and ghl_payloads is None and not live_webhook_url:
+                raise ValueError(
+                    "audit_n8n_ghl_automation requires at least one of 'n8n_workflow', 'ghl_payloads', or 'live_webhook_url'."
+                )
+            n8n_report = (
+                N8nWorkflowAuditor().audit_workflow(n8n_workflow).to_dict()
+                if n8n_workflow is not None
+                else None
+            )
+            ghl_report = (
+                GhlWebhookAuditor()
+                .audit_payloads(
+                    ghl_payloads if ghl_payloads is not None else [],
+                    live_webhook_url=(str(live_webhook_url) if live_webhook_url else None),
+                    live_webhook_payload=args.get("live_webhook_payload"),
+                    timeout_s=float(args.get("timeout_s", 10.0)),
+                )
+                .to_dict()
+                if (ghl_payloads is not None or live_webhook_url)
+                else None
+            )
+            return self._text_result(
+                {
+                    "read_only_hitl": True,
+                    "n8n_report": n8n_report,
+                    "ghl_report": ghl_report,
+                }
+            )
 
         raise KeyError(name)
 

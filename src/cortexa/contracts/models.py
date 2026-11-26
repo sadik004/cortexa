@@ -633,3 +633,179 @@ class MetaEmqScoreReport:
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
+
+class CampaignFlagType(str, Enum):
+    """Deterministic campaign health and spend-efficiency flags."""
+
+    AD_FATIGUE = "AD_FATIGUE"
+    LEARNING_LIMITED = "LEARNING_LIMITED"
+    WASTED_SPEND_BLEED = "WASTED_SPEND_BLEED"
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignRowAudit:
+    """Exact Decimal-computed audit metrics and deterministic flags for one campaign/adset."""
+
+    campaign_id: str
+    campaign_name: str
+    platform: str
+    spend: Decimal
+    revenue: Decimal
+    impressions: int
+    clicks: int
+    conversions: Decimal
+    weekly_conversions: Decimal
+    frequency: Decimal
+    ctr: Decimal
+    ctr_pct: Decimal
+    cpc: Optional[Decimal]
+    cpa: Optional[Decimal]
+    roas: Decimal
+    break_even_roas: Decimal
+    break_even_cpa: Optional[Decimal]
+    flags: Tuple[CampaignFlagType, ...]
+    findings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "campaign_id": self.campaign_id,
+            "campaign_name": self.campaign_name,
+            "platform": self.platform,
+            "spend": str(self.spend),
+            "revenue": str(self.revenue),
+            "impressions": self.impressions,
+            "clicks": self.clicks,
+            "conversions": str(self.conversions),
+            "weekly_conversions": str(self.weekly_conversions),
+            "frequency": str(self.frequency),
+            "ctr": str(self.ctr),
+            "ctr_pct": str(self.ctr_pct),
+            "cpc": str(self.cpc) if self.cpc is not None else None,
+            "cpa": str(self.cpa) if self.cpa is not None else None,
+            "roas": str(self.roas),
+            "break_even_roas": str(self.break_even_roas),
+            "break_even_cpa": str(self.break_even_cpa) if self.break_even_cpa is not None else None,
+            "flags": [f.value for f in self.flags],
+            "findings": list(self.findings),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignPortfolioAuditReport:
+    """Portfolio-level exact Decimal ROAS, MER, Break-Even CPA, and fatigue audit report."""
+
+    gross_margin: Decimal
+    break_even_roas: Decimal
+    break_even_cpa: Optional[Decimal]
+    total_spend: Decimal
+    total_revenue: Decimal
+    total_conversions: Decimal
+    mer: Decimal
+    blended_cpa: Optional[Decimal]
+    flagged_count: int
+    ad_fatigue_count: int
+    learning_limited_count: int
+    wasted_spend_bleed_count: int
+    wasted_spend_total: Decimal
+    read_only_hitl: bool
+    rows: Tuple[CampaignRowAudit, ...]
+    findings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "gross_margin": str(self.gross_margin),
+            "break_even_roas": str(self.break_even_roas),
+            "break_even_cpa": str(self.break_even_cpa) if self.break_even_cpa is not None else None,
+            "total_spend": str(self.total_spend),
+            "total_revenue": str(self.total_revenue),
+            "total_conversions": str(self.total_conversions),
+            "mer": str(self.mer),
+            "blended_cpa": str(self.blended_cpa) if self.blended_cpa is not None else None,
+            "flagged_count": self.flagged_count,
+            "ad_fatigue_count": self.ad_fatigue_count,
+            "learning_limited_count": self.learning_limited_count,
+            "wasted_spend_bleed_count": self.wasted_spend_bleed_count,
+            "wasted_spend_total": str(self.wasted_spend_total),
+            "read_only_hitl": self.read_only_hitl,
+            "rows": [r.to_dict() for r in self.rows],
+            "findings": list(self.findings),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+class AutomationAuditSeverity(str, Enum):
+    """Severity rating for n8n workflow and GoHighLevel webhook audits."""
+
+    PASS = "PASS"
+    WARN = "WARN"
+    CRITICAL = "CRITICAL"
+
+
+@dataclass(frozen=True, slots=True)
+class N8nWorkflowAuditReport:
+    """Static security, reliability, and graph integrity audit report for an n8n workflow JSON."""
+
+    workflow_name: str
+    node_count: int
+    hardcoded_secret_nodes: Tuple[str, ...]
+    missing_retry_nodes: Tuple[str, ...]
+    has_error_trigger: bool
+    orphan_nodes: Tuple[str, ...]
+    severity: AutomationAuditSeverity
+    passed: bool
+    findings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "workflow_name": self.workflow_name,
+            "node_count": self.node_count,
+            "hardcoded_secret_nodes": list(self.hardcoded_secret_nodes),
+            "missing_retry_nodes": list(self.missing_retry_nodes),
+            "has_error_trigger": self.has_error_trigger,
+            "orphan_nodes": list(self.orphan_nodes),
+            "severity": self.severity.value,
+            "passed": self.passed,
+            "findings": list(self.findings),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class GhlWebhookAuditReport:
+    """GoHighLevel lead/webhook attribution, dedup-key, and optional live delivery audit report."""
+
+    total_payloads: int
+    missing_attribution_indices: Tuple[int, ...]
+    missing_dedup_key_indices: Tuple[int, ...]
+    duplicate_dedup_keys: Tuple[str, ...]
+    live_webhook_checked: bool
+    live_webhook_delivered: Optional[bool]
+    live_webhook_status: Optional[int]
+    severity: AutomationAuditSeverity
+    passed: bool
+    findings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total_payloads": self.total_payloads,
+            "missing_attribution_indices": list(self.missing_attribution_indices),
+            "missing_dedup_key_indices": list(self.missing_dedup_key_indices),
+            "duplicate_dedup_keys": list(self.duplicate_dedup_keys),
+            "live_webhook_checked": self.live_webhook_checked,
+            "live_webhook_delivered": self.live_webhook_delivered,
+            "live_webhook_status": self.live_webhook_status,
+            "severity": self.severity.value,
+            "passed": self.passed,
+            "findings": list(self.findings),
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+

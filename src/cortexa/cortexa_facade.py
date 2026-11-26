@@ -1643,6 +1643,76 @@ class Cortexa:
             **kwargs,
         )
 
+    @staticmethod
+    def audit_campaign_roas(
+        *,
+        gross_margin: Any,
+        rows: Optional[List[Dict[str, Any]]] = None,
+        csv_text: Optional[str] = None,
+        json_text: Optional[str] = None,
+        average_order_value: Optional[Any] = None,
+        break_even_cpa: Optional[Any] = None,
+        total_business_revenue: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """HITL read-only exact Decimal Campaign ROAS, Break-Even CPA, MER, and fatigue audit."""
+        from cortexa.brain.campaign_roas_auditor import CampaignRoasFatigueEngine
+
+        engine = CampaignRoasFatigueEngine()
+        if csv_text is not None:
+            report = engine.audit_csv(
+                csv_text,
+                gross_margin=gross_margin,
+                average_order_value=average_order_value,
+                break_even_cpa=break_even_cpa,
+                total_business_revenue=total_business_revenue,
+            )
+        elif json_text is not None:
+            report = engine.audit_json(
+                json_text,
+                gross_margin=gross_margin,
+                average_order_value=average_order_value,
+                break_even_cpa=break_even_cpa,
+                total_business_revenue=total_business_revenue,
+            )
+        else:
+            report = engine.audit_rows(
+                rows or [],
+                gross_margin=gross_margin,
+                average_order_value=average_order_value,
+                break_even_cpa=break_even_cpa,
+                total_business_revenue=total_business_revenue,
+            )
+        return report.to_dict()
+
+    @staticmethod
+    def audit_n8n_workflow(workflow: Any) -> Dict[str, Any]:
+        """HITL read-only static audit of an n8n workflow JSON for secrets, retries, error handlers, and orphans."""
+        from cortexa.brain.campaign_roas_auditor import N8nWorkflowAuditor
+
+        return N8nWorkflowAuditor().audit_workflow(workflow).to_dict()
+
+    @staticmethod
+    def audit_ghl_webhooks(
+        payloads: Any,
+        *,
+        live_webhook_url: Optional[str] = None,
+        live_webhook_payload: Optional[Dict[str, Any]] = None,
+        timeout_s: float = 10.0,
+    ) -> Dict[str, Any]:
+        """HITL read-only GoHighLevel webhook attribution, contact dedup, and optional live HTTP delivery audit."""
+        from cortexa.brain.campaign_roas_auditor import GhlWebhookAuditor
+
+        return (
+            GhlWebhookAuditor()
+            .audit_payloads(
+                payloads,
+                live_webhook_url=live_webhook_url,
+                live_webhook_payload=live_webhook_payload,
+                timeout_s=timeout_s,
+            )
+            .to_dict()
+        )
+
 
 
 

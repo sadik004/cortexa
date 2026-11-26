@@ -35,16 +35,23 @@ from cortexa.brain.live_funnel_auditor import (
     format_markdown_audit_report,
     inject_attribution_params,
 )
+from cortexa.brain.campaign_roas_auditor import (
+    CampaignRoasFatigueEngine,
+    GhlWebhookAuditor,
+    N8nWorkflowAuditor,
+)
 
 __all__ = [
     "DEFAULT_ISO_4217_CURRENCIES",
     "AdsAuditor",
     "AdsTelemetryIngestor",
+    "CampaignRoasFatigueEngine",
     "ExpertProvider",
     "FunnelAuditResourceFilter",
     "GdprConsentModeV2Auditor",
     "GeminiAPIExpertProvider",
     "GeminiWebTutorProvider",
+    "GhlWebhookAuditor",
     "GoogleAdsEnhancedAuditor",
     "LiveFunnelAuditor",
     "LiveFunnelAuditResult",
@@ -52,6 +59,7 @@ __all__ = [
     "MetaCapiDeduplicationAuditor",
     "MetaEmqScorer",
     "MultiExpertCouncil",
+    "N8nWorkflowAuditor",
     "NotebookLMExpertProvider",
     "RealityDrivenCurriculum",
     "TelemetryPayloadGate",

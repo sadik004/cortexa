@@ -395,13 +395,15 @@ def test_streamable_http_mcp_asgi_endpoint() -> None:
         )
         assert status_list == 200
         tools = body_list["result"]["tools"]
-        assert len(tools) == 37
+        assert len(tools) == 39
         names = {t["name"] for t in tools}
         assert "stealth_open_page" in names
         assert "stealth_get_snapshot" in names
         assert "trigger_webhook" in names
         assert "audit_live_funnel" in names
         assert "consult_expert_council" in names
+        assert "audit_campaign_roas" in names
+        assert "audit_n8n_ghl_automation" in names
 
         # 4. tools/call execution via Bearer token decrements credit
         assert gateway.tenant_credits[api_key] == 100
