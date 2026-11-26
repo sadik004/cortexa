@@ -378,6 +378,8 @@ class LiveFunnelAuditor:
         self,
         *,
         browser_provider: Optional[PlaywrightBrowserPoolProvider] = None,
+        cdp_url: Optional[str] = None,
+        shared_profile_dir: Optional[str] = None,
         headless: bool = True,
         timeout_ms: float = 15_000.0,
         max_body_bytes: int = 65_536,
@@ -390,6 +392,8 @@ class LiveFunnelAuditor:
             allow_images=False,
             timeout_ms=timeout_ms,
         )
+        self.cdp_url = cdp_url
+        self.shared_profile_dir = shared_profile_dir
         self.timeout_ms = float(timeout_ms)
         self.max_body_bytes = int(max_body_bytes)
         self.max_events = int(max_events)
@@ -397,6 +401,19 @@ class LiveFunnelAuditor:
     async def close(self) -> None:
         if self._owns_provider:
             await self._provider.close()
+
+    def _resolve_cdp_endpoint(self) -> Optional[str]:
+        if self.cdp_url:
+            from cortexa.session.chrome_cdp_hub import validate_cdp_url
+
+            return validate_cdp_url(self.cdp_url)
+        if self.shared_profile_dir:
+            from cortexa.session.chrome_cdp_hub import discover_running_hub
+
+            ep = discover_running_hub(self.shared_profile_dir)
+            if ep is not None:
+                return ep.cdp_url
+        return None
 
     async def audit_funnel_async(
         self,
@@ -423,9 +440,28 @@ class LiveFunnelAuditor:
         )
         step_urls: List[str] = [entry_url, *[str(u) for u in extra_step_urls]]
 
-        browser = await self._provider._ensure_browser()
-        context = await browser.new_context(viewport={"width": 1366, "height": 900})
-        await context.add_init_script(self._provider._build_stealth_init_script())
+        resolved_cdp = await asyncio.to_thread(self._resolve_cdp_endpoint)
+        cdp_pw: Any = None
+        cdp_browser: Any = None
+        attached_shared_context = False
+
+        if resolved_cdp is not None:
+            from cortexa.providers.live_providers import _async_playwright
+
+            if _async_playwright is None:
+                raise RuntimeError("Playwright async API unavailable for CDP funnel audit.")
+            cdp_pw = await _async_playwright().start()
+            cdp_browser = await cdp_pw.chromium.connect_over_cdp(resolved_cdp)
+            existing_ctxs = cdp_browser.contexts
+            if existing_ctxs:
+                context = existing_ctxs[0]
+                attached_shared_context = True
+            else:
+                context = await cdp_browser.new_context(viewport={"width": 1366, "height": 900})
+        else:
+            browser = await self._provider._ensure_browser()
+            context = await browser.new_context(viewport={"width": 1366, "height": 900})
+            await context.add_init_script(self._provider._build_stealth_init_script())
 
         res_filter = FunnelAuditResourceFilter()
 
@@ -436,7 +472,8 @@ class LiveFunnelAuditor:
             else:
                 await route.continue_()
 
-        await context.route("**/*", _route_handler)
+        if not attached_shared_context:
+            await context.route("**/*", _route_handler)
 
         ingestor = AdsTelemetryIngestor(
             max_body_bytes=self.max_body_bytes,
@@ -519,8 +556,12 @@ class LiveFunnelAuditor:
             task = asyncio.create_task(_capture_response(resp))
             pending_tasks.append(task)
 
+        page_ref: Any = None
         try:
             page = await context.new_page()
+            page_ref = page
+            if attached_shared_context:
+                await page.route("**/*", _route_handler)
             page.on("response", _on_response)
 
             for idx, step_url in enumerate(step_urls, start=1):
@@ -606,7 +647,15 @@ class LiveFunnelAuditor:
             fbc_present = "_fbc" in cookie_names
             gcl_aw_present = "_gcl_aw" in cookie_names or "_gcl_gb" in cookie_names
         finally:
-            await context.close()
+            if attached_shared_context:
+                if page_ref is not None and not page_ref.is_closed():
+                    await page_ref.close()
+            else:
+                await context.close()
+            if cdp_browser is not None:
+                await cdp_browser.close()
+            if cdp_pw is not None:
+                await cdp_pw.stop()
 
         all_records = ingestor.records
         extracted_pixel_events: List[CapiEvent] = []

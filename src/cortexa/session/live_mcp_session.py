@@ -331,13 +331,42 @@ class LiveMCPSessionManager:
             effective_headless = headless if headless is not None else self.default_headless
             target_cdp = cdp_url if cdp_url is not None else self.default_cdp_url
             is_cdp_live = False
-            if self.allow_cdp and target_cdp:
-                _validate_cdp_url(target_cdp)
-                is_cdp_live = await asyncio.to_thread(self._probe_cdp, target_cdp)
-                if not is_cdp_live and not effective_headless and sys.platform == "win32":
-                    if await asyncio.to_thread(_launch_desktop_chrome_cdp):
-                        await asyncio.sleep(1.2)
-                        is_cdp_live = await asyncio.to_thread(self._probe_cdp, target_cdp)
+            if self.allow_cdp:
+                # Auto-discover running SharedChromeCDPHub for the requested profile first (zero ProcessSingleton lock)
+                if cdp_url is None:
+                    from cortexa.session.chrome_cdp_hub import discover_running_hub
+
+                    candidate_profile = _validate_user_data_dir(
+                        user_data_dir or self.default_user_data_dir,
+                        allowed_root=self.allowed_profile_root,
+                    )
+                    hub_ep = await asyncio.to_thread(discover_running_hub, candidate_profile)
+                    if hub_ep is not None:
+                        target_cdp = hub_ep.cdp_url
+                        is_cdp_live = True
+
+                if not is_cdp_live and target_cdp:
+                    _validate_cdp_url(target_cdp)
+                    is_cdp_live = await asyncio.to_thread(self._probe_cdp, target_cdp)
+                    if not is_cdp_live and not effective_headless and sys.platform == "win32":
+                        from cortexa.session.chrome_cdp_hub import SharedChromeCDPHub
+
+                        candidate_profile = _validate_user_data_dir(
+                            user_data_dir or self.default_user_data_dir,
+                            allowed_root=self.allowed_profile_root,
+                        )
+                        parsed_cdp = urlparse(target_cdp)
+                        hub = SharedChromeCDPHub(
+                            candidate_profile,
+                            preferred_port=int(parsed_cdp.port or 9224),
+                            headless=False,
+                        )
+                        try:
+                            hub_ep = await asyncio.to_thread(hub.ensure_running)
+                            target_cdp = hub_ep.cdp_url
+                            is_cdp_live = True
+                        except Exception as hub_exc:
+                            logger.warning("SharedChromeCDPHub desktop launch failed: %s", hub_exc)
 
             pw = await self._async_ensure_playwright()
             browser_obj: Optional[Any] = None
