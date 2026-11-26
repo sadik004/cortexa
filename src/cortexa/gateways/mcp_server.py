@@ -457,6 +457,35 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["url"],
         },
     },
+    {
+        "name": "consult_expert_council",
+        "description": "Consults Cortexa's parallel Multi-Expert Brain Council (crystallized verified skills, NotebookLM domain notebooks, Gemini API, and Shared CDP Gemini Web Tutor) and returns a synthesized CouncilVerdict with explicit red-team risk flags and degraded warnings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "domain": {
+                    "type": "string",
+                    "enum": [
+                        "ads_tracking",
+                        "campaign_roas",
+                        "stealth_browser",
+                        "n8n_automation",
+                        "ghl_revops",
+                        "backend_arch",
+                        "general",
+                    ],
+                    "default": "general",
+                },
+                "include_skills": {"type": "boolean", "default": True},
+                "use_notebooklm": {"type": "boolean", "default": False},
+                "use_gemini_api": {"type": "boolean", "default": True},
+                "use_gemini_web": {"type": "boolean", "default": False},
+                "repo_root": {"type": "string"},
+            },
+            "required": ["question"],
+        },
+    },
 ]
 
 
@@ -928,6 +957,33 @@ class CortexaMCPServer:
                 test_wbraid=(str(args["test_wbraid"]) if args.get("test_wbraid") else None),
             )
             return self._text_result(result.to_dict())
+
+        if name == "consult_expert_council":
+            from cortexa.brain.expert_council import (
+                GeminiAPIExpertProvider,
+                GeminiWebTutorProvider,
+                LocalSkillsKnowledgeProvider,
+                MultiExpertCouncil,
+                NotebookLMExpertProvider,
+            )
+
+            question = str(args.get("question", "")).strip()
+            if not question:
+                raise ValueError("consult_expert_council requires a non-empty 'question'.")
+            domain = str(args.get("domain", "general"))
+            repo_root = Path(str(args.get("repo_root") or Path.cwd())).resolve()
+            providers: List[Any] = []
+            if bool(args.get("include_skills", True)):
+                providers.append(LocalSkillsKnowledgeProvider(repo_root))
+            if bool(args.get("use_notebooklm", False)):
+                providers.append(NotebookLMExpertProvider())
+            if bool(args.get("use_gemini_api", True)):
+                providers.append(GeminiAPIExpertProvider())
+            if bool(args.get("use_gemini_web", False)):
+                providers.append(GeminiWebTutorProvider(repo_root))
+            council = MultiExpertCouncil(providers)
+            verdict = council.consult(question, domain=domain)
+            return self._text_result(verdict.to_dict())
 
         raise KeyError(name)
 

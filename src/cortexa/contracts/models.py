@@ -364,3 +364,93 @@ class AdsAuditSummary:
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
+
+class ExpertDomain(str, Enum):
+    ADS_TRACKING = "ads_tracking"
+    CAMPAIGN_ROAS = "campaign_roas"
+    STEALTH_BROWSER = "stealth_browser"
+    N8N_AUTOMATION = "n8n_automation"
+    GHL_REVOPS = "ghl_revops"
+    BACKEND_ARCH = "backend_arch"
+    GENERAL = "general"
+
+
+class CurriculumStepStatus(str, Enum):
+    LOCKED = "LOCKED"
+    READY = "READY"
+    IN_PROGRESS = "IN_PROGRESS"
+    PASSED = "PASSED"
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertOpinion:
+    expert_id: str
+    role: str
+    domain: ExpertDomain
+    source_backend: str
+    response_text: str
+    citations: Tuple[str, ...] = ()
+    risk_flags: Tuple[str, ...] = ()
+    latency_ms: float = 0.0
+    degraded: bool = False
+    error_detail: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["domain"] = self.domain.value
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class CouncilVerdict:
+    question: str
+    domain: ExpertDomain
+    notebook_id: Optional[str]
+    opinions: Tuple[ExpertOpinion, ...]
+    agreed_points: Tuple[str, ...]
+    red_team_risks: Tuple[str, ...]
+    degraded_warnings: Tuple[str, ...]
+    recommended_actions: Tuple[str, ...]
+    synthesized_markdown: str
+    decided_at_ts: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "question": self.question,
+            "domain": self.domain.value,
+            "notebook_id": self.notebook_id,
+            "opinions": [o.to_dict() for o in self.opinions],
+            "agreed_points": list(self.agreed_points),
+            "red_team_risks": list(self.red_team_risks),
+            "degraded_warnings": list(self.degraded_warnings),
+            "recommended_actions": list(self.recommended_actions),
+            "synthesized_markdown": self.synthesized_markdown,
+            "decided_at_ts": self.decided_at_ts,
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
+
+@dataclass(frozen=True, slots=True)
+class CurriculumLevel:
+    level_id: str
+    domain: ExpertDomain
+    title: str
+    real_world_target: str
+    acceptance_checks: Tuple[str, ...]
+    status: CurriculumStepStatus = CurriculumStepStatus.READY
+    skill_name: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["domain"] = self.domain.value
+        d["status"] = self.status.value
+        return d
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+
