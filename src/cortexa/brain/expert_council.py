@@ -184,6 +184,7 @@ class LocalSkillsKnowledgeProvider:
                 rows = conn.execute(
                     f"SELECT id, ticket_id, name, domain_template, {wf_col} FROM skills WHERE l_eval = 1 ORDER BY id DESC"
                 ).fetchall()
+            scored: List[Tuple[int, int, int, str, str, List[Any]]] = []
             for row in rows:
                 skill_id, ticket_id, name, dom_tmpl, steps_json = row
                 try:
@@ -193,10 +194,15 @@ class LocalSkillsKnowledgeProvider:
                     steps = []
                 blob = f"{name} {dom_tmpl} {' '.join(str(s) for s in steps)}".lower()
                 overlap = sum(1 for tok in q_tokens if tok in blob)
-                if overlap > 0 or len(matched_lines) < 3:
-                    citations.append(f"skill#{skill_id}:{ticket_id}:{name}")
-                    step_preview = "; ".join(str(s) for s in steps[:3])
-                    matched_lines.append(f"- **Skill #{skill_id} ({name})**: {step_preview}")
+                scored.append((overlap, int(skill_id), str(ticket_id), str(name), str(dom_tmpl), steps))
+
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            positive = [item for item in scored if item[0] > 0]
+            top_rows = (positive if positive else scored)[:5]
+            for _overlap, skill_id, ticket_id, name, _dom_tmpl, steps in top_rows:
+                citations.append(f"skill#{skill_id}:{ticket_id}:{name}")
+                step_preview = "; ".join(str(s) for s in steps[:3])
+                matched_lines.append(f"- **Skill #{skill_id} ({name})**: {step_preview}")
         except sqlite3.Error as exc:
             return ExpertOpinion(
                 expert_id=self.expert_id,
@@ -225,6 +231,35 @@ class LocalSkillsKnowledgeProvider:
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             degraded=False,
         )
+
+
+def _redact_api_key(text: str, api_key: str) -> str:
+    redacted = str(text)
+    if api_key:
+        redacted = redacted.replace(api_key, "[REDACTED]")
+    redacted = re.sub(r"AIza[0-9A-Za-z\-_]{16,}", "[REDACTED]", redacted)
+    redacted = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", redacted)
+    return redacted
+
+
+def _extract_key_points(response_text: str, max_points: int = 3) -> List[str]:
+    bullets: List[str] = []
+    prose: List[str] = []
+    for raw_ln in response_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.lower() == "gemini said":
+            continue
+        if ln.startswith("#"):
+            continue
+        cleaned = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", ln).strip()
+        if not cleaned:
+            continue
+        if ln != cleaned:
+            bullets.append(cleaned[:240])
+        else:
+            prose.append(cleaned[:240])
+    chosen = bullets[:max_points] if bullets else prose[:max_points]
+    return chosen
 
 
 class GeminiAPIExpertProvider:
@@ -269,7 +304,7 @@ class GeminiAPIExpertProvider:
                 error_detail="GEMINI_API_KEY is not configured; skipped Gemini API expert.",
             )
 
-        ctx_block = "\n".join(context_snippets[:4])
+        ctx_block = "\n".join(str(s)[:600] for s in context_snippets[:4])
         prompt_text = (
             f"Role: {self.role}\n"
             f"Domain: {domain.value}\n"
@@ -277,16 +312,23 @@ class GeminiAPIExpertProvider:
             f"Question:\n{question}\n\n"
             "Respond concisely with concrete architectural guidance and explicit [RISK] flags where applicable."
         )
-        endpoint = f"{self.api_base_url}/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        endpoint = f"{self.api_base_url}/v1beta/models/{self.model}:generateContent"
         payload = json.dumps(
-            {"contents": [{"role": "user", "parts": [{"text": prompt_text}]}]},
+            {
+                "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+                "generationConfig": {"maxOutputTokens": 1024},
+            },
             ensure_ascii=False,
         ).encode("utf-8")
         req = urllib.request.Request(
             endpoint,
             data=payload,
             method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "CortexaExpertCouncil/1.0"},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "CortexaExpertCouncil/1.0",
+                "x-goog-api-key": self.api_key,
+            },
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
@@ -329,7 +371,7 @@ class GeminiAPIExpertProvider:
                 response_text="",
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
                 degraded=True,
-                error_detail=f"Gemini API request failed: {exc}",
+                error_detail=_redact_api_key(f"Gemini API request failed: {exc}", self.api_key),
             )
 
 
@@ -554,6 +596,7 @@ class MultiExpertCouncil:
         domain: str | ExpertDomain = ExpertDomain.GENERAL,
         context_snippets: Sequence[str] = (),
         now_ts: Optional[float] = None,
+        debate_rounds: int = 1,
     ) -> CouncilVerdict:
         resolved_domain = parse_expert_domain(domain)
         nb_id = resolve_notebook_id(resolved_domain, overrides=self.notebook_overrides)
@@ -561,40 +604,69 @@ class MultiExpertCouncil:
         lead_role, critic_role = _DOMAIN_PERSONAS.get(
             resolved_domain, _DOMAIN_PERSONAS[ExpertDomain.GENERAL]
         )
+        persona_snippet = (
+            f"[Domain Personas] Lead Architect: {lead_role} | Red-Team Critic: {critic_role}"
+        )
+        base_snippets: Tuple[str, ...] = (
+            persona_snippet,
+            *(str(s)[:600] for s in context_snippets),
+        )
 
-        ordered_opinions: List[Optional[ExpertOpinion]] = [None] * len(self.providers)
+        def _run_round(q_text: str, snippets: Sequence[str]) -> Tuple[ExpertOpinion, ...]:
+            ordered: List[Optional[ExpertOpinion]] = [None] * len(self.providers)
 
-        def _invoke(idx: int, prov: ExpertProvider) -> Tuple[int, ExpertOpinion]:
-            t0 = time.perf_counter()
-            try:
-                op = prov.query(
-                    question=question,
-                    domain=resolved_domain,
-                    notebook_id=nb_id,
-                    context_snippets=context_snippets,
+            def _invoke(idx: int, prov: ExpertProvider) -> Tuple[int, ExpertOpinion]:
+                t0 = time.perf_counter()
+                try:
+                    op = prov.query(
+                        question=q_text,
+                        domain=resolved_domain,
+                        notebook_id=nb_id,
+                        context_snippets=snippets,
+                    )
+                    return idx, op
+                except Exception as exc:
+                    _logger.warning("Expert provider '%s' raised unhandled error: %s", prov.expert_id, exc)
+                    return idx, ExpertOpinion(
+                        expert_id=prov.expert_id,
+                        role=prov.role,
+                        domain=resolved_domain,
+                        source_backend=prov.source_backend,
+                        response_text="",
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                        degraded=True,
+                        error_detail=f"{type(exc).__name__}: {exc}",
+                    )
+
+            if self.providers:
+                with ThreadPoolExecutor(max_workers=min(self.max_workers, len(self.providers))) as pool:
+                    futures = [pool.submit(_invoke, idx, prov) for idx, prov in enumerate(self.providers)]
+                    for fut in as_completed(futures):
+                        idx, opinion = fut.result()
+                        ordered[idx] = opinion
+            return tuple(op for op in ordered if op is not None)
+
+        opinions = _run_round(question, base_snippets)
+        rounds = max(1, int(debate_rounds))
+        if rounds >= 2 and any(not op.degraded for op in opinions):
+            r1_digest_lines: List[str] = []
+            for op in opinions:
+                if op.degraded:
+                    continue
+                pts = _extract_key_points(op.response_text, max_points=2)
+                risks_str = "; ".join(op.risk_flags[:2]) if op.risk_flags else "none"
+                r1_digest_lines.append(
+                    f"[{op.role}] Points: {' | '.join(pts) or 'N/A'} | Risks: {risks_str}"
                 )
-                return idx, op
-            except Exception as exc:
-                _logger.warning("Expert provider '%s' raised unhandled error: %s", prov.expert_id, exc)
-                return idx, ExpertOpinion(
-                    expert_id=prov.expert_id,
-                    role=prov.role,
-                    domain=resolved_domain,
-                    source_backend=prov.source_backend,
-                    response_text="",
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    degraded=True,
-                    error_detail=f"{type(exc).__name__}: {exc}",
-                )
+            r2_snippet = "[Round 1 Digest]\n" + "\n".join(r1_digest_lines)
+            r2_question = (
+                f"{question}\n\n[Round 2 Critique & Consensus as {critic_role} / {lead_role}]: "
+                "Challenge Round 1 assumptions and produce final consensus."
+            )
+            r2_opinions = _run_round(r2_question, (persona_snippet, r2_snippet[:600], *(str(s)[:600] for s in context_snippets[:2])))
+            if any(not op.degraded for op in r2_opinions):
+                opinions = r2_opinions
 
-        if self.providers:
-            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(self.providers))) as pool:
-                futures = [pool.submit(_invoke, idx, prov) for idx, prov in enumerate(self.providers)]
-                for fut in as_completed(futures):
-                    idx, opinion = fut.result()
-                    ordered_opinions[idx] = opinion
-
-        opinions = tuple(op for op in ordered_opinions if op is not None)
         agreed_points: List[str] = []
         red_team_risks: List[str] = []
         degraded_warnings: List[str] = []
@@ -607,16 +679,9 @@ class MultiExpertCouncil:
                     f"[{op.expert_id}/{op.source_backend}] {op.error_detail or 'Provider degraded'}"
                 )
                 continue
-            first_line = next(
-                (
-                    ln.strip()
-                    for ln in op.response_text.splitlines()
-                    if ln.strip() and ln.strip().lower() != "gemini said"
-                ),
-                "",
-            )
-            if first_line:
-                agreed_points.append(f"{op.role}: {first_line[:220]}")
+            pts = _extract_key_points(op.response_text, max_points=3)
+            for pt in pts:
+                agreed_points.append(f"{op.role}: {pt}")
             for rf in op.risk_flags:
                 tag = f"{rf} (flagged by {op.expert_id})"
                 if tag not in seen_risks:

@@ -214,6 +214,7 @@ def test_mcp_server_consult_expert_council_tool_dispatch(tmp_path: Path) -> None
                     "use_gemini_api": False,
                     "use_gemini_web": False,
                     "use_notebooklm": False,
+                    "include_raw": True,
                 },
             },
         }
@@ -236,7 +237,7 @@ def test_gemini_web_tutor_provider_headless_default_and_mcp_schema(tmp_path: Pat
     headless_provider = GeminiWebTutorProvider(tmp_path, headless=True)
     assert headless_provider.headless is True
 
-    tools_by_name = {t["name"]: t for t in CortexaMCPServer.list_tools()}
+    tools_by_name = {t["name"]: t for t in CortexaMCPServer.list_tools(profile="full")}
     council_schema = tools_by_name["consult_expert_council"]["inputSchema"]["properties"]
     assert "headless" in council_schema
     assert council_schema["headless"]["type"] == "boolean"

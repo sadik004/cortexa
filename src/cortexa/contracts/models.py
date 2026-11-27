@@ -361,6 +361,40 @@ class AdsAuditSummary:
             "audited_at_ts": self.audited_at_ts,
         }
 
+    def to_compact_dict(
+        self,
+        include_records: bool = False,
+        include_raw_storage: bool = False,
+    ) -> Dict[str, Any]:
+        tracking_prefixes = ("_fbp", "_fbc", "_ga", "_gcl_", "gclid", "gbraid", "wbraid", "_ttp")
+
+        def _is_tracking_key(k: str) -> bool:
+            kl = k.lower()
+            return any(kl == p or kl.startswith(p) or p in kl for p in tracking_prefixes)
+
+        compact_steps: List[Dict[str, Any]] = []
+        for s in self.steps:
+            sd = s.to_dict()
+            if not include_raw_storage:
+                sd["cookies"] = [pair for pair in sd.get("cookies", ()) if _is_tracking_key(str(pair[0]))]
+                sd["storage"] = [pair for pair in sd.get("storage", ()) if _is_tracking_key(str(pair[0]))]
+            compact_steps.append(sd)
+
+        out: Dict[str, Any] = {
+            "steps": compact_steps,
+            "accepted_records_count": len(self.accepted_records),
+            "quarantined_records_count": len(self.quarantined_records),
+            "dropped_events_count": self.dropped_events_count,
+            "truncated_records_count": self.truncated_records_count,
+            "deduplication": self.deduplication.to_dict(),
+            "google_ads": self.google_ads.to_dict(),
+            "audited_at_ts": self.audited_at_ts,
+        }
+        if include_records:
+            out["accepted_records"] = [r.to_dict() for r in self.accepted_records]
+            out["quarantined_records"] = [r.to_dict() for r in self.quarantined_records]
+        return out
+
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
@@ -417,12 +451,30 @@ class CouncilVerdict:
     synthesized_markdown: str
     decided_at_ts: float
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, include_raw_opinions: bool = False) -> Dict[str, Any]:
+        if include_raw_opinions:
+            opinions_payload = [o.to_dict() for o in self.opinions]
+        else:
+            opinions_payload = [
+                {
+                    "expert_id": o.expert_id,
+                    "role": o.role,
+                    "domain": o.domain.value,
+                    "source_backend": o.source_backend,
+                    "latency_ms": o.latency_ms,
+                    "degraded": o.degraded,
+                    "error_detail": o.error_detail,
+                    "response_chars": len(o.response_text),
+                    "citations": list(o.citations),
+                    "risk_flags": list(o.risk_flags),
+                }
+                for o in self.opinions
+            ]
         return {
             "question": self.question,
             "domain": self.domain.value,
             "notebook_id": self.notebook_id,
-            "opinions": [o.to_dict() for o in self.opinions],
+            "opinions": opinions_payload,
             "agreed_points": list(self.agreed_points),
             "red_team_risks": list(self.red_team_risks),
             "degraded_warnings": list(self.degraded_warnings),

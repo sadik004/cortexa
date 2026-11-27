@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import time
@@ -544,14 +545,98 @@ class CortexaMCPServer:
             self._live_sessions.close()
             self._live_sessions = None
 
-    @staticmethod
-    def list_tools() -> List[Dict[str, Any]]:
-        return list(_TOOL_DEFINITIONS)
+    _CORE_EXCLUDED_TOOLS: frozenset[str] = frozenset(
+        {
+            "crawl",
+            "execute_workflow",
+            "inspect_state",
+            "workflow_navigate",
+            "workflow_resolve",
+            "workflow_extract",
+            "workflow_search",
+            "workflow_verify",
+            "export_to_postgres",
+            "cache_redis_operation",
+            "memory_pid_health",
+            "audit_biometrics",
+        }
+    )
 
     @staticmethod
-    def _text_result(payload: Any, is_error: bool = False) -> Dict[str, Any]:
+    def _compact_tool_definition(tool: Dict[str, Any]) -> Dict[str, Any]:
+        desc = str(tool.get("description", "")).split(". ")[0].strip()
+        if len(desc) > 48:
+            desc = desc[:45].rstrip() + "..."
+        raw_schema = tool.get("inputSchema") or {}
+        compact_schema: Dict[str, Any] = {
+            k: v for k, v in raw_schema.items() if k != "properties"
+        }
+        raw_props = raw_schema.get("properties")
+        if isinstance(raw_props, dict):
+            compact_props: Dict[str, Any] = {}
+            for pname, pspec in raw_props.items():
+                if isinstance(pspec, dict):
+                    compact_props[pname] = {
+                        pk: pv
+                        for pk, pv in pspec.items()
+                        if pk not in ("description", "default")
+                    }
+                else:
+                    compact_props[pname] = pspec
+            compact_schema["properties"] = compact_props
         return {
-            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, default=str)}],
+            "name": tool["name"],
+            "description": desc,
+            "inputSchema": compact_schema,
+        }
+
+    @classmethod
+    def list_tools(cls, profile: Optional[str] = None) -> List[Dict[str, Any]]:
+        selected = (
+            profile
+            if profile is not None
+            else os.environ.get("CORTEXA_MCP_PROFILE", "core")
+        )
+        if str(selected).strip().lower() == "full":
+            return list(_TOOL_DEFINITIONS)
+        return [
+            cls._compact_tool_definition(t)
+            for t in _TOOL_DEFINITIONS
+            if t.get("name") not in cls._CORE_EXCLUDED_TOOLS
+        ]
+
+    @staticmethod
+    def _text_result(
+        payload: Any,
+        is_error: bool = False,
+        max_chars: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        if max_chars is not None:
+            limit = int(max_chars)
+        else:
+            raw_env = os.environ.get("CORTEXA_MCP_MAX_RESULT_CHARS", "16000").strip()
+            try:
+                limit = int(raw_env)
+            except ValueError:
+                limit = 16_000
+        if limit > 0 and len(text) > limit:
+            orig_len = len(text)
+            preview_budget = max(64, limit - 160)
+            while preview_budget >= 0:
+                capped_payload = {
+                    "truncated": True,
+                    "original_chars": orig_len,
+                    "max_chars": limit,
+                    "preview": text[:preview_budget],
+                }
+                encoded = json.dumps(capped_payload, ensure_ascii=False)
+                if len(encoded) <= limit or preview_budget == 0:
+                    text = encoded
+                    break
+                preview_budget = max(0, preview_budget - max(32, len(encoded) - limit + 16))
+        return {
+            "content": [{"type": "text", "text": text}],
             "isError": is_error,
         }
 
@@ -689,13 +774,27 @@ class CortexaMCPServer:
 
         if name in ("stealth_get_snapshot", "get_snapshot"):
             sid = args.get("session_id")
+            max_md = int(args.get("max_markdown_chars", 6_000))
+            inc_el = bool(args.get("include_elements", False))
             if sid and self.live_sessions.has_session(sid):
-                res = self.live_sessions.get_snapshot(sid)
+                res = self.live_sessions.get_snapshot(
+                    sid, max_markdown_chars=max_md, include_elements=inc_el
+                )
                 return self._text_result(res)
 
             html = str(args.get("html", "<html><body></body></html>"))
             distilled = self.sdk.distiller.distill(html)
-            return self._text_result({"session_id": args.get("session_id", "default"), "markdown": distilled.fit_markdown})
+            raw_md = distilled.fit_markdown or ""
+            total_md = len(raw_md)
+            capped_md = raw_md[:max_md] if max_md > 0 else raw_md
+            return self._text_result(
+                {
+                    "session_id": args.get("session_id", "default"),
+                    "markdown": capped_md,
+                    "markdown_truncated": total_md > len(capped_md),
+                    "markdown_total_chars": total_md,
+                }
+            )
 
         if name in ("stealth_navigate", "navigate"):
             sid = args.get("session_id")
@@ -988,7 +1087,9 @@ class CortexaMCPServer:
                 test_fbclid=str(args.get("test_fbclid", "CORTEXA_TEST_FBCLID")),
                 test_wbraid=(str(args["test_wbraid"]) if args.get("test_wbraid") else None),
             )
-            return self._text_result(result.to_dict())
+            include_raw = bool(args.get("include_raw", False))
+            payload = result.to_dict() if include_raw else result.to_compact_dict()
+            return self._text_result(payload)
 
         if name == "consult_expert_council":
             from cortexa.brain.expert_council import (
@@ -1018,9 +1119,11 @@ class CortexaMCPServer:
                         headless=bool(args.get("headless", False)),
                     )
                 )
+            include_raw = bool(args.get("include_raw", False))
+            debate_rounds = int(args.get("debate_rounds", 1))
             council = MultiExpertCouncil(providers)
-            verdict = council.consult(question, domain=domain)
-            return self._text_result(verdict.to_dict())
+            verdict = council.consult(question, domain=domain, debate_rounds=debate_rounds)
+            return self._text_result(verdict.to_dict(include_raw_opinions=include_raw))
 
         if name == "audit_campaign_roas":
             from cortexa.brain.campaign_roas_auditor import CampaignRoasFatigueEngine

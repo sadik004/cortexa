@@ -225,6 +225,23 @@ def extract_tracking_ids(
     return tuple(sorted(pixel_ids)), tuple(sorted(ga4_ids)), tuple(sorted(gtm_ids))
 
 
+_TRACKING_STORAGE_KEYS: Tuple[str, ...] = (
+    "_fbp",
+    "_fbc",
+    "_ga",
+    "_gcl_",
+    "gclid",
+    "gbraid",
+    "wbraid",
+    "_ttp",
+)
+
+
+def _is_tracking_storage_key(key: str) -> bool:
+    kl = str(key).lower()
+    return any(kl == p or kl.startswith(p) or p in kl for p in _TRACKING_STORAGE_KEYS)
+
+
 @dataclass(frozen=True, slots=True)
 class LiveFunnelAuditResult:
     target_url: str
@@ -255,6 +272,39 @@ class LiveFunnelAuditResult:
             "captured_beacon_count": self.captured_beacon_count,
             "script_urls_seen": list(self.script_urls_seen),
             "summary": self.summary.to_dict(),
+            "markdown_report": self.markdown_report,
+        }
+
+    def to_compact_dict(
+        self,
+        include_records: bool = False,
+        include_raw_storage: bool = False,
+    ) -> Dict[str, Any]:
+        compact_summary = self.summary.to_compact_dict(
+            include_records=include_records,
+            include_raw_storage=include_raw_storage,
+        )
+        if not include_raw_storage:
+            for st in compact_summary.get("steps", []):
+                st["cookies"] = [p for p in st.get("cookies", []) if _is_tracking_storage_key(p[0])]
+                st["storage"] = [p for p in st.get("storage", []) if _is_tracking_storage_key(p[0])]
+        return {
+            "target_url": self.target_url,
+            "entry_url_with_params": self.entry_url_with_params,
+            "detected_pixel_ids": list(self.detected_pixel_ids),
+            "detected_ga4_ids": list(self.detected_ga4_ids),
+            "detected_gtm_ids": list(self.detected_gtm_ids),
+            "tracking_ids": {
+                "meta_pixel_ids": list(self.detected_pixel_ids),
+                "ga4_ids": list(self.detected_ga4_ids),
+                "gtm_ids": list(self.detected_gtm_ids),
+            },
+            "fbp_cookie_present": self.fbp_cookie_present,
+            "fbc_cookie_present": self.fbc_cookie_present,
+            "gcl_aw_cookie_present": self.gcl_aw_cookie_present,
+            "blocked_heavy_assets": self.blocked_heavy_assets,
+            "captured_beacon_count": self.captured_beacon_count,
+            "summary": compact_summary,
             "markdown_report": self.markdown_report,
         }
 

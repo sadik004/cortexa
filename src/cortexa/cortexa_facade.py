@@ -1593,18 +1593,19 @@ class Cortexa:
         html: str,
         status_code: int = 200,
         extracted_record: Optional[Dict[str, Any]] = None,
+        include_chunks: bool = False,
+        include_hydration: bool = False,
     ) -> Dict[str, Any]:
-        """Distill pre-fetched HTML into markdown, truth verdict, hydration payload, and RAG chunks."""
+        """Distill pre-fetched HTML into markdown, truth verdict, hydration summary, and optional chunks."""
         canon = canonicalize_url(url)
         hydrator = ZeroDOMHydrationHarvester()
         distiller = FitMarkdownDistiller()
         truth_gate = TruthAndPromptQuarantineGate()
-        chunker = DistillRAGChunker(max_tokens=80)
         hydration = hydrator.harvest(html)
         distilled = distiller.distill(html)
         verdict = truth_gate.inspect(status_code, distilled.fit_markdown or html, extracted_record=extracted_record)
-        chunks = chunker.chunk_markdown(canon, verdict.sanitized_text) if verdict.passed else []
-        return {
+        hydration_keys = sorted(hydration.keys()) if isinstance(hydration, dict) else []
+        out: Dict[str, Any] = {
             "url": canon,
             "status_code": int(status_code),
             "passed_truth_gate": verdict.passed,
@@ -1613,9 +1614,15 @@ class Cortexa:
             "token_reduction_pct": distilled.token_reduction_pct,
             "tables_extracted": distilled.tables_extracted,
             "honeypots_stripped": distilled.honeypots_stripped,
-            "hydration": hydration,
-            "rag_chunks": [c.content for c in chunks],
+            "hydration_keys": hydration_keys,
         }
+        if include_hydration:
+            out["hydration"] = hydration
+        if include_chunks:
+            chunker = DistillRAGChunker(max_tokens=80)
+            chunks = chunker.chunk_markdown(canon, verdict.sanitized_text) if verdict.passed else []
+            out["rag_chunks"] = [c.content for c in chunks]
+        return out
 
     def learn_schema(self, domain_id: str, sample_html: str, sample_values: Dict[str, str]) -> SynthesizedTemplateSchema:
         """Induce an extraction schema from sample HTML and ground-truth field values."""

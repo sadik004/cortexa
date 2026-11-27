@@ -136,7 +136,7 @@ def test_live_interactive_mcp_session_flow(interactive_server: int, tmp_path: Pa
                 "method": "tools/call",
                 "params": {
                     "name": "stealth_get_snapshot",
-                    "arguments": {"session_id": sid},
+                    "arguments": {"session_id": sid, "include_elements": True},
                 },
             }
         )
@@ -214,7 +214,7 @@ def test_live_interactive_mcp_session_flow(interactive_server: int, tmp_path: Pa
                 "method": "tools/call",
                 "params": {
                     "name": "stealth_get_snapshot",
-                    "arguments": {"session_id": sid},
+                    "arguments": {"session_id": sid, "include_elements": True},
                 },
             }
         )
@@ -293,7 +293,7 @@ def test_live_interactive_mcp_session_flow(interactive_server: int, tmp_path: Pa
                 "method": "tools/call",
                 "params": {
                     "name": "stealth_get_snapshot",
-                    "arguments": {"session_id": sid},
+                    "arguments": {"session_id": sid, "include_elements": True},
                 },
             }
         )
@@ -333,7 +333,8 @@ def test_live_interactive_mcp_session_flow(interactive_server: int, tmp_path: Pa
         srv.close()
 
 
-def test_streamable_http_mcp_asgi_endpoint() -> None:
+def test_streamable_http_mcp_asgi_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CORTEXA_MCP_PROFILE", "full")
     api_key = f"cortexa_key_{secrets.token_hex(6)}"
     gateway = CortexaSaaSGateway(api_keys={api_key: 100})
 
@@ -663,7 +664,7 @@ def test_coordinate_click_sensitive_guardrail_and_dry_run_no_mutation(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "stealth_get_snapshot", "arguments": {"session_id": sid}},
+                "params": {"name": "stealth_get_snapshot", "arguments": {"session_id": sid, "include_elements": True}},
             }
         )
         elements = json.loads(snap_resp["result"]["content"][0]["text"])["elements"]
@@ -726,7 +727,7 @@ def test_coordinate_click_sensitive_guardrail_and_dry_run_no_mutation(
                 "jsonrpc": "2.0",
                 "id": 6,
                 "method": "tools/call",
-                "params": {"name": "stealth_get_snapshot", "arguments": {"session_id": sid}},
+                "params": {"name": "stealth_get_snapshot", "arguments": {"session_id": sid, "include_elements": True}},
             }
         )
         assert "SAVED:keep_me" in json.loads(snap_after["result"]["content"][0]["text"])["markdown"]

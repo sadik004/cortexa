@@ -441,22 +441,49 @@ class LiveMCPSessionManager:
             raise KeyError(f"Active session '{sid}' not found. Call stealth_open_page first.")
         return session
 
-    async def _async_get_snapshot(self, session_id: str) -> Dict[str, Any]:
+    async def _async_get_snapshot(
+        self,
+        session_id: str,
+        max_markdown_chars: int = 6_000,
+        include_elements: bool = False,
+    ) -> Dict[str, Any]:
         session = self._get_session_or_raise(session_id)
         session.last_active = time.time()
         page = session.page
         elements: List[Dict[str, Any]] = await page.evaluate(_DOM_SNAPSHOT_JS)
         session.indexed_elements = {int(el["ref_id"]): el for el in elements}
-        summary_lines = [
-            f'[{el["ref_id"]}] <{el["tag"]}> "{el["text"]}" (selector="{el["selector"]}", x={el["center_x"]}, y={el["center_y"]})'
-            for el in elements
-        ]
+        summary_lines = []
+        for el in elements:
+            if el.get("ref_id") is not None:
+                summary_lines.append(
+                    f'[{el["ref_id"]}] <{el["tag"]}> "{el["text"]}" (x={el["center_x"]}, y={el["center_y"]})'
+                )
+            else:
+                summary_lines.append(
+                    f'<{el["tag"]}> "{el["text"]}" (selector="{el["selector"]}", x={el["center_x"]}, y={el["center_y"]})'
+                )
         distilled = self.distiller.distill(await page.content())
-        return {
-            "session_id": session.session_id, "url": page.url, "title": await page.title(),
-            "element_count": len(elements), "elements": elements,
-            "indexed_summary": "\n".join(summary_lines), "markdown": distilled.fit_markdown or distilled.raw_markdown,
+        full_md = distilled.fit_markdown or distilled.raw_markdown or ""
+        total_md_chars = len(full_md)
+        if max_markdown_chars > 0 and total_md_chars > max_markdown_chars:
+            capped_md = full_md[:max_markdown_chars]
+            md_truncated = True
+        else:
+            capped_md = full_md
+            md_truncated = False
+        payload: Dict[str, Any] = {
+            "session_id": session.session_id,
+            "url": page.url,
+            "title": await page.title(),
+            "element_count": len(elements),
+            "indexed_summary": "\n".join(summary_lines),
+            "markdown": capped_md,
+            "markdown_truncated": md_truncated,
+            "markdown_total_chars": total_md_chars,
         }
+        if include_elements:
+            payload["elements"] = elements
+        return payload
 
     async def _async_navigate(self, session_id: str, url: str) -> Dict[str, Any]:
         session = self._get_session_or_raise(session_id)
@@ -632,8 +659,19 @@ class LiveMCPSessionManager:
     def open_session(self, url: str, session_id: Optional[str] = None, cdp_url: Optional[str] = None, user_data_dir: Optional[str] = None, headless: Optional[bool] = None, profile_id: str = "WIN11_CHROME124_NVIDIA", blocked_domains: Optional[List[str]] = None) -> Dict[str, Any]:
         return self._run_coro(self._async_open_session(url=url, session_id=session_id, cdp_url=cdp_url, user_data_dir=user_data_dir, headless=headless, profile_id=profile_id, blocked_domains=blocked_domains))
 
-    def get_snapshot(self, session_id: str) -> Dict[str, Any]:
-        return self._run_coro(self._async_get_snapshot(session_id))
+    def get_snapshot(
+        self,
+        session_id: str,
+        max_markdown_chars: int = 6_000,
+        include_elements: bool = False,
+    ) -> Dict[str, Any]:
+        return self._run_coro(
+            self._async_get_snapshot(
+                session_id,
+                max_markdown_chars=max_markdown_chars,
+                include_elements=include_elements,
+            )
+        )
 
     def navigate(self, session_id: str, url: str) -> Dict[str, Any]:
         return self._run_coro(self._async_navigate(session_id, url))
