@@ -570,6 +570,9 @@ def parse_architect_directive(
     )
 
 
+_GEMINI_CHAT_URL_RE = re.compile(r"/app/[A-Za-z0-9_-]{6,}")
+
+
 class GeminiWebTutorProvider:
     """Connects to Gemini Web via aci-gate CortexaGeminiWebBridge (automatically reusing SharedChromeCDPHub)."""
 
@@ -613,8 +616,12 @@ class GeminiWebTutorProvider:
             _logger.debug("Could not read %s: %s", self.threads_file, exc)
             return {}
 
+    @staticmethod
+    def is_persistent_chat_url(chat_url: str) -> bool:
+        return bool(_GEMINI_CHAT_URL_RE.search(str(chat_url or "")))
+
     def save_thread(self, ticket_id: str, chat_url: str) -> None:
-        if not ticket_id or not chat_url:
+        if not ticket_id or not self.is_persistent_chat_url(chat_url):
             return
         threads = self.load_threads()
         threads[str(ticket_id)] = str(chat_url)
@@ -676,7 +683,8 @@ class GeminiWebTutorProvider:
             )
 
         threads = self.load_threads() if ticket_id else {}
-        saved_url = threads.get(str(ticket_id)) if ticket_id else None
+        raw_saved_url = threads.get(str(ticket_id)) if ticket_id else None
+        saved_url = raw_saved_url if (raw_saved_url and self.is_persistent_chat_url(raw_saved_url)) else None
         effective_url = saved_url if (saved_url and new_thread is not True) else self.target_url
         use_new_thread = bool(new_thread) if new_thread is not None else (not bool(saved_url))
 
@@ -690,9 +698,37 @@ class GeminiWebTutorProvider:
                 headless=self.headless,
                 response_timeout_ms=self.response_timeout_ms,
             ) as bridge:
+                # Allow font & image on gemini.google.com so UI icons/fonts render cleanly; block only media.
+                page_ref = bridge._ensure_page()
+                if page_ref is not None:
+                    try:
+                        page_ref.unroute("**/*")
+                    except Exception as unroute_exc:
+                        _logger.debug("Optional unroute skipped: %s", unroute_exc)
+
+                    def _gemini_ui_route_filter(route: Any) -> None:
+                        if route.request.resource_type == "media":
+                            route.abort()
+                        else:
+                            route.continue_()
+
+                    page_ref.route("**/*", _gemini_ui_route_filter)
+
                 reply = bridge.chat_turn(prompt, new_thread=use_new_thread)
-                active_url = str(getattr(bridge, "current_url", "") or getattr(bridge, "target_url", effective_url))
-                if ticket_id and active_url:
+                live_page = getattr(bridge, "_page", None) or page_ref
+                if live_page is not None and not live_page.is_closed():
+                    try:
+                        live_page.wait_for_function(
+                            r"() => /\/app\/[A-Za-z0-9_-]{6,}/.test(window.location.pathname)",
+                            timeout=8_000,
+                        )
+                    except Exception as url_exc:
+                        _logger.debug("Gemini chat_id URL did not settle within 8s: %s", url_exc)
+                    active_url = str(getattr(live_page, "url", "") or effective_url)
+                else:
+                    active_url = str(getattr(bridge, "current_url", "") or getattr(bridge, "target_url", effective_url))
+
+                if ticket_id and self.is_persistent_chat_url(active_url):
                     self.save_thread(str(ticket_id), active_url)
             return ExpertOpinion(
                 expert_id=self.expert_id,

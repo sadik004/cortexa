@@ -104,9 +104,17 @@ def test_gemini_web_profile_thread_persistence_and_dom_waiter(tmp_path: Path, mo
     finally:
         os.environ.pop("CORTEXA_CHROME_PROFILE", None)
 
+    # Reject bare /app URL; accept only real /app/<chat_id> URL
+    prov_default.save_thread("T-BARE", "https://gemini.google.com/app")
+    assert "T-BARE" not in prov_default.load_threads()
+
     prov_default.save_thread("T-GEMINI-1", "https://gemini.google.com/app/thread999")
     loaded = prov_default.load_threads()
     assert loaded == {"T-GEMINI-1": "https://gemini.google.com/app/thread999"}
+
+    q_src = inspect.getsource(GeminiWebTutorProvider.query)
+    assert 'resource_type == "media"' in q_src
+    assert "is_persistent_chat_url" in q_src
 
     wait_src = inspect.getsource(GeminiWebTutorProvider.wait_for_dom_stream_complete)
     assert "wait_for_function" in wait_src
