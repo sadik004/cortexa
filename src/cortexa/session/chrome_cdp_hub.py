@@ -186,8 +186,64 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def validate_initial_url(url: str) -> str:
+    """Reject CLI flag injection (`-...`) and non-HTTP(S)/about schemes."""
+    raw = str(url or "").strip()
+    if not raw or raw.startswith("-"):
+        raise CortexaError(f"Invalid initial_url (flag injection blocked): {url!r}")
+    parsed = urlparse(raw)
+    if (parsed.scheme or "").lower() not in ("http", "https", "about"):
+        raise CortexaError(f"Disallowed initial_url scheme: {url!r}")
+    return raw
+
+
+def _is_chrome_process(pid: int) -> bool:
+    """Verify PID still belongs to Chrome/Chromium before terminating (prevents PID reuse kills)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return False
+            low = (proc.stdout or "").lower()
+            return ("chrome" in low or "chromium" in low) and "no tasks are running" not in low
+        except Exception as exc:
+            _logger.debug("Process identity check failed for PID %d: %s", pid, exc)
+            return False
+    cmdline_path = Path(f"/proc/{int(pid)}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            raw = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            return "chrome" in raw or "chromium" in raw
+        except OSError:
+            return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "comm="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        low = (proc.stdout or "").lower()
+        return proc.returncode == 0 and ("chrome" in low or "chromium" in low)
+    except Exception as exc:
+        _logger.debug("POSIX process identity check failed for PID %d: %s", pid, exc)
+        return False
+
+
 def _terminate_pid(pid: int) -> bool:
     if pid <= 0 or not _is_pid_alive(pid):
+        return False
+    if not _is_chrome_process(pid):
+        _logger.warning("Refusing to terminate PID %d: process is no longer Chrome/Chromium", pid)
         return False
     if sys.platform == "win32":
         proc = subprocess.run(
@@ -374,6 +430,7 @@ class SharedChromeCDPHub:
 
     def ensure_running(self, *, initial_url: str = "about:blank") -> CDPHubEndpoint:
         """Return existing live Chrome CDP Hub endpoint or start a single persistent Chrome instance."""
+        safe_initial_url = validate_initial_url(initial_url)
         existing = discover_running_hub(self.profile_dir)
         if existing is not None:
             return existing
@@ -411,7 +468,7 @@ class SharedChromeCDPHub:
                 args.append("--headless=new")
             else:
                 args.append("--start-maximized")
-            args.append(str(initial_url))
+            args.append(safe_initial_url)
 
             popen_kwargs: Dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,

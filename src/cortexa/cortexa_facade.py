@@ -186,7 +186,7 @@ CREATE TABLE IF NOT EXISTS executions (
 
     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-    trace_id TEXT TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
 
     target TEXT NOT NULL,
 
@@ -501,7 +501,7 @@ class InfrastructureNamespace:
 
             row = conn.execute(
 
-                "SELECT id, url, operation FROM tasks WHERE status='pending' ORDER BY priority DESC LIMIT 1"
+                "SELECT id, url, operation FROM tasks WHERE status='pending' OR status LIKE 'retry:%' ORDER BY priority DESC LIMIT 1"
 
             ).fetchone()
 

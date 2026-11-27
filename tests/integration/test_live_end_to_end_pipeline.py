@@ -308,6 +308,7 @@ def test_spec_closure_preclick_and_mcp_trigger_webhook() -> None:
                         "name": "trigger_webhook",
                         "arguments": {
                             "webhook_url": f"http://127.0.0.1:{port}/notify",
+                            "allow_private": True,
                             "payload": {"status": "done", "token": token},
                         },
                     },

@@ -5,11 +5,13 @@ from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 import asyncio
 import importlib
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
@@ -18,6 +20,41 @@ import urllib.request
 from cortexa.gateways.sdk import Cortexa
 
 _logger = logging.getLogger(__name__)
+_MAX_FETCH_BYTES = 5 * 1024 * 1024
+
+
+class UnknownToolError(Exception):
+    """Raised when an MCP tools/call targets an unregistered tool name."""
+
+
+def _validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
+    """Block non-HTTP(S) schemes and private/loopback/link-local SSRF targets unless explicitly opted in."""
+    cleaned = str(url or "").strip()
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    hostname = parsed.hostname
+    if scheme not in ("http", "https") or not hostname:
+        raise ValueError(f"Blocked disallowed URL scheme or host: {url!r}")
+
+    eff_allow_private = allow_private or (os.environ.get("CORTEXA_ALLOW_PRIVATE_NET", "").strip() == "1")
+    try:
+        addr_infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve host {hostname!r}: {exc}") from exc
+
+    for info in addr_infos:
+        ip_str = str(info[4][0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not eff_allow_private and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"SSRF blocked private/loopback address {ip_obj} for {url!r}")
+    return cleaned
 
 _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -641,11 +678,15 @@ class CortexaMCPServer:
         }
 
     @staticmethod
-    def _safe_fetch_html(url: str) -> str:
-        req = urllib.request.Request(url, headers={"User-Agent": "CortexaMCP/1.0"})
+    def _safe_fetch_html(url: str, *, allow_private: bool = False) -> str:
+        safe_url = _validate_outbound_url(url, allow_private=allow_private)
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "CortexaMCP/1.0"})
         with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = resp.read(_MAX_FETCH_BYTES + 1)
+            if len(raw) > _MAX_FETCH_BYTES:
+                raise ValueError(f"Response exceeded {_MAX_FETCH_BYTES} byte limit for {safe_url!r}")
             charset = resp.headers.get_content_charset() or "utf-8"
-            return resp.read().decode(charset, errors="replace")
+            return raw.decode(charset, errors="replace")
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "cortexa_scrape_html":
@@ -662,7 +703,7 @@ class CortexaMCPServer:
             url = str(args.get("url", "https://localhost"))
             html = args.get("html")
             if html is None:
-                html = self._safe_fetch_html(url)
+                html = self._safe_fetch_html(url, allow_private=bool(args.get("allow_private", False)))
             return self._text_result(self.sdk.scrape_html(url, str(html)))
 
         if name in ("crawl_domain", "crawl"):
@@ -1046,9 +1087,10 @@ class CortexaMCPServer:
             return self._text_result({"condition_type": cond, "satisfied": (exp in act) if exp else True})
 
         if name == "trigger_webhook":
-            webhook_url = str(args.get("webhook_url", "")).strip()
-            if not webhook_url.startswith(("http://", "https://")):
-                raise ValueError(f"Invalid webhook_url: {webhook_url}")
+            webhook_url = _validate_outbound_url(
+                str(args.get("webhook_url", "")).strip(),
+                allow_private=bool(args.get("allow_private", False)),
+            )
             payload_bytes = json.dumps(args.get("payload") or {}, ensure_ascii=False, default=str).encode("utf-8")
             timeout_s = float(args.get("timeout", 10.0))
             req = urllib.request.Request(
@@ -1058,7 +1100,10 @@ class CortexaMCPServer:
                 headers={"Content-Type": "application/json", "User-Agent": "CortexaMCP/2.0"},
             )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                resp_body = resp.read().decode("utf-8", errors="replace")
+                raw_resp = resp.read(_MAX_FETCH_BYTES + 1)
+                if len(raw_resp) > _MAX_FETCH_BYTES:
+                    raise ValueError(f"Webhook response exceeded {_MAX_FETCH_BYTES} byte limit for {webhook_url!r}")
+                resp_body = raw_resp.decode("utf-8", errors="replace")
                 status_code = int(resp.status)
             return self._text_result(
                 {
@@ -1192,17 +1237,23 @@ class CortexaMCPServer:
                 }
             )
 
-        raise KeyError(name)
+        raise UnknownToolError(name)
 
     def handle_jsonrpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         # [AI_SLOT_START: HANDLE_MCP_JSONRPC20_REQUEST]
+        if not isinstance(request, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+        # Per JSON-RPC 2.0 / MCP spec, notifications (no id) must not receive a response.
+        if "id" not in request:
+            return None
+
         req_id = request.get("id")
         method = str(request.get("method", ""))
         params = request.get("params") or {}
-
-        # Per JSON-RPC 2.0 / MCP spec, notifications (no id) must not receive a response.
-        if "id" not in request and method.startswith("notifications/"):
-            return None
 
         if method == "initialize":
             return {
@@ -1224,7 +1275,7 @@ class CortexaMCPServer:
             try:
                 res = self._dispatch_tool(t_name, dict(args))
                 return {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except KeyError:
+            except UnknownToolError:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

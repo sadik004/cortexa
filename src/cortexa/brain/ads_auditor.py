@@ -189,6 +189,8 @@ def classify_telemetry_kind(url: str, status_code: int, content_type: str) -> Te
     path = (parsed.path or "").lower()
     ctype = (content_type or "").split(";", 1)[0].strip().lower()
 
+    if ctype in ("text/html", "application/xhtml+xml"):
+        return TelemetryKind.HTML_DOCUMENT
     if "graph.facebook.com" in host or any(m in path for m in _CAPI_PATH_MARKERS):
         return TelemetryKind.CAPI_JSON
     if status_code == 204 or ctype == "image/gif":
@@ -199,10 +201,6 @@ def classify_telemetry_kind(url: str, status_code: int, content_type: str) -> Te
         return TelemetryKind.BEACON
     if any(path == m or path.startswith(f"{m}/") for m in _BEACON_PATH_MARKERS):
         return TelemetryKind.BEACON
-    if ctype == "application/json" or ctype.endswith("+json"):
-        return TelemetryKind.CAPI_JSON
-    if ctype in ("text/html", "application/xhtml+xml"):
-        return TelemetryKind.HTML_DOCUMENT
     return TelemetryKind.OTHER
 
 
@@ -388,6 +386,22 @@ class AdsTelemetryIngestor:
         if len(raw_bytes) > self.max_body_bytes:
             truncated = True
             self._truncated_records_count += 1
+            if kind == TelemetryKind.CAPI_JSON:
+                record = TelemetryRecord(
+                    step_index=step.step_index,
+                    url=target_url,
+                    ts=float(step.ts),
+                    kind=kind,
+                    status_code=int(status_code),
+                    content_type=str(content_type),
+                    payload=None,
+                    amount=None,
+                    truncated=True,
+                    quarantined=True,
+                    quarantine_reason=QuarantineReason.OVERSIZED_BODY,
+                )
+                self._records.append(record)
+                return record
             sliced = raw_bytes[: self.max_body_bytes]
             bounded_body = sliced if isinstance(body, bytes) else sliced.decode("utf-8", errors="replace")
 
@@ -455,6 +469,8 @@ class MetaCapiDeduplicationAuditor:
         duplicate_id_set: set[str] = set()
         currency_mismatches: List[str] = []
         currency_mismatch_set: set[str] = set()
+        value_mismatches: List[str] = []
+        value_mismatch_set: set[str] = set()
         skewed_ids: List[str] = []
         skewed_id_set: set[str] = set()
         totals_by_currency: Dict[str, Decimal] = {}
@@ -490,6 +506,14 @@ class MetaCapiDeduplicationAuditor:
                 ):
                     currency_mismatch_set.add(ev_id)
                     currency_mismatches.append(ev_id)
+                if (
+                    prior.amount is not None
+                    and ev.amount is not None
+                    and prior.amount.value != ev.amount.value
+                    and ev_id not in value_mismatch_set
+                ):
+                    value_mismatch_set.add(ev_id)
+                    value_mismatches.append(ev_id)
                 continue
 
             seen_by_key[dedup_key] = ev
@@ -525,6 +549,14 @@ class MetaCapiDeduplicationAuditor:
                     ):
                         currency_mismatch_set.add(key[1])
                         currency_mismatches.append(key[1])
+                    if (
+                        pev.amount is not None
+                        and cev.amount is not None
+                        and pev.amount.value != cev.amount.value
+                        and key[1] not in value_mismatch_set
+                    ):
+                        value_mismatch_set.add(key[1])
+                        value_mismatches.append(key[1])
                 else:
                     unmatched_pixel_ids.append(key[1])
 
@@ -543,6 +575,7 @@ class MetaCapiDeduplicationAuditor:
             unmatched_pixel_ids=tuple(unmatched_pixel_ids),
             unmatched_capi_ids=tuple(unmatched_capi_ids),
             skewed_event_ids=tuple(skewed_ids),
+            value_mismatches=tuple(value_mismatches),
         )
 
 

@@ -564,7 +564,18 @@ class LiveFunnelAuditor:
                 if kind == TelemetryKind.BEACON:
                     # Use request POST body when beacon returns HTTP 204 / 1x1 GIF
                     body_payload = req_post if req_post else b""
-                elif kind in (TelemetryKind.CAPI_JSON, TelemetryKind.HTML_DOCUMENT):
+                elif kind == TelemetryKind.CAPI_JSON:
+                    # Prioritize request POST body (Meta CAPI / sGTM payload lives in POST request)
+                    if req_post:
+                        body_payload = req_post
+                    else:
+                        try:
+                            raw_bytes = await resp.body()
+                            body_payload = raw_bytes[: self.max_body_bytes + 1]
+                        except Exception as body_exc:
+                            _logger.debug("Skipped unreadable CAPI response body for %s: %s", r_url, body_exc)
+                            body_payload = b""
+                elif kind == TelemetryKind.HTML_DOCUMENT:
                     try:
                         raw_bytes = await resp.body()
                         body_payload = raw_bytes[: self.max_body_bytes + 1]
@@ -592,14 +603,34 @@ class LiveFunnelAuditor:
                 )
                 if rec is not None and rec.kind == TelemetryKind.CAPI_JSON and not rec.quarantined:
                     if isinstance(rec.payload, dict) and isinstance(rec.payload.get("data"), list):
+                        url_pixel_match = re.search(r"/v\d+\.\d+/(\d{6,20})/events", r_url)
+                        url_pixel_id = url_pixel_match.group(1) if url_pixel_match else None
+                        top_pixel_id = rec.payload.get("pixel_id") or url_pixel_id
                         for item in rec.payload["data"]:
                             if isinstance(item, dict) and item.get("event_name"):
+                                custom_data = item.get("custom_data") if isinstance(item.get("custom_data"), dict) else {}
+                                user_data = item.get("user_data") if isinstance(item.get("user_data"), dict) else {}
+                                item_amount: Optional[MonetaryAmount] = None
+                                raw_val = custom_data.get("value")
+                                raw_cur = custom_data.get("currency")
+                                if raw_val is not None and raw_cur is not None:
+                                    dec_val, dec_err = parse_decimal_amount(raw_val)
+                                    cur_code, cur_err = normalize_currency(str(raw_cur))
+                                    if dec_err is None and cur_err is None and dec_val is not None and cur_code is not None and dec_val > Decimal("0"):
+                                        item_amount = MonetaryAmount(value=dec_val, currency=cur_code)
+                                ev_pixel = item.get("pixel_id") or top_pixel_id
+                                ev_fbp = user_data.get("fbp") or item.get("fbp")
+                                ev_fbc = user_data.get("fbc") or item.get("fbc")
                                 captured_capi_events.append(
                                     CapiEvent(
                                         event_name=str(item["event_name"]),
                                         event_time=float(item.get("event_time", ev_step.ts)),
                                         event_id=str(item["event_id"]) if item.get("event_id") else None,
+                                        amount=item_amount,
                                         source_url=r_url,
+                                        pixel_id=str(ev_pixel) if ev_pixel else None,
+                                        fbp=str(ev_fbp) if ev_fbp else None,
+                                        fbc=str(ev_fbc) if ev_fbc else None,
                                     )
                                 )
             except Exception as cap_exc:
@@ -626,7 +657,10 @@ class LiveFunnelAuditor:
                     await page.wait_for_load_state("networkidle", timeout=min(5_000.0, self.timeout_ms))
                 except Exception as idle_exc:
                     _logger.debug("Network idle settle window elapsed on %s: %s", step_url, type(idle_exc).__name__)
-                await page.wait_for_function("() => document.readyState === 'complete'", timeout=self.timeout_ms)
+                try:
+                    await page.wait_for_function("() => document.readyState === 'complete'", timeout=self.timeout_ms)
+                except Exception as ready_exc:
+                    _logger.debug("Document readyState wait elapsed on %s: %s", step_url, type(ready_exc).__name__)
                 if wait_selector and idx == 1:
                     await page.wait_for_selector(wait_selector, timeout=self.timeout_ms)
 
@@ -700,6 +734,12 @@ class LiveFunnelAuditor:
             fbc_present = "_fbc" in cookie_names
             gcl_aw_present = "_gcl_aw" in cookie_names or "_gcl_gb" in cookie_names
         finally:
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+                pending_tasks.clear()
             if attached_shared_context:
                 if page_ref is not None and not page_ref.is_closed():
                     await page_ref.close()

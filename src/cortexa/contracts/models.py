@@ -310,6 +310,7 @@ class DeduplicationAuditReport:
     unmatched_pixel_ids: Tuple[str, ...] = ()
     unmatched_capi_ids: Tuple[str, ...] = ()
     skewed_event_ids: Tuple[str, ...] = ()
+    value_mismatches: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

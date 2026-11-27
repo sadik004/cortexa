@@ -262,13 +262,14 @@ class LiveMCPSessionManager:
     def _run_coro(self, coro: Any, timeout: float = 60.0) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self._ensure_loop()).result(timeout=timeout)
 
-    def _build_stealth_init_script(self, profile_id: str) -> str:
+    def _build_stealth_init_script(self, profile_id: str, *, canvas_seed: Optional[int] = None) -> str:
         prof = CoherentProfileLoader.get_profile(profile_id)
+        eff_seed = canvas_seed if canvas_seed is not None else int.from_bytes(os.urandom(4), "big")
         return "\n".join([
             V8BytecodeAndStackShield.build_init_script(),
             NavigatorPropertyMask.build_init_script(prof),
             WebGLVendorRendererSpoofer.build_init_script(prof),
-            Mulberry32CanvasSpoofer.build_init_script(42),
+            Mulberry32CanvasSpoofer.build_init_script(eff_seed),
         ])
 
     def _probe_cdp(self, cdp_url: str) -> bool:
@@ -381,6 +382,7 @@ class LiveMCPSessionManager:
                     contexts = browser_obj.contexts
                     context_obj = contexts[0] if contexts else await browser_obj.new_context()
                     page_obj = await context_obj.new_page()
+                    await page_obj.add_init_script(self._build_stealth_init_script(profile_id))
                     mode = "cdp"
                 except Exception as exc:
                     logger.warning("CDP connect failed (%s), falling back to persistent profile: %s", target_cdp, exc)
@@ -560,6 +562,7 @@ class LiveMCPSessionManager:
     async def _async_type_text(
         self, session_id: str, text: str, ref_id: Optional[int] = None, selector: Optional[str] = None,
         clear_first: bool = False, press_enter: bool = False, dry_run: bool = False,
+        keystroke_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         session = self._get_session_or_raise(session_id)
         session.last_active = time.time()
@@ -579,7 +582,8 @@ class LiveMCPSessionManager:
             await page.keyboard.press("Control+A")
             await page.keyboard.press("Backspace")
 
-        events = WeibullKeystrokeEngine(seed=42).generate_typing_sequence(text)
+        eff_seed = keystroke_seed if keystroke_seed is not None else int.from_bytes(os.urandom(4), "big")
+        events = WeibullKeystrokeEngine(seed=eff_seed).generate_typing_sequence(text)
         keydown_ts = [float(ev["timestamp_ms"]) for ev in events if ev.get("event") == "keydown"]
         for idx, char in enumerate(text):
             delta_ms = max(5, min(60, int(round(keydown_ts[idx] - (keydown_ts[idx - 1] if idx > 0 else 0.0))))) if idx < len(keydown_ts) else 15
