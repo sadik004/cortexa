@@ -862,3 +862,36 @@ class GhlWebhookAuditReport:
     def model_dump(self) -> Dict[str, Any]:
         return self.to_dict()
 
+
+class ArchitectStrategy(str, Enum):
+    USE_EXISTING = "USE_EXISTING"
+    BUILD_NEW_TOOL = "BUILD_NEW_TOOL"
+    HITL_REQUIRED = "HITL_REQUIRED"
+
+
+@dataclass(frozen=True, slots=True)
+class ArchitectDirective:
+    """Structured Use-vs-Build directive returned by MultiExpertCouncil.consult_senior_architect."""
+
+    strategy: ArchitectStrategy
+    safety_rule: str
+    action_steps: Tuple[str, ...]
+    proof_command: str
+    thread_url: str = ""
+    rounds_used: int = 1
+    raw_summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "strategy": self.strategy.value,
+            "safety_rule": self.safety_rule,
+            "action_steps": list(self.action_steps),
+            "proof_command": self.proof_command,
+            "thread_url": self.thread_url,
+            "rounds_used": self.rounds_used,
+            "raw_summary": self.raw_summary,
+        }
+
+    def model_dump(self) -> Dict[str, Any]:
+        return self.to_dict()
+

@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 
 from cortexa.contracts.models import (
+    ArchitectDirective,
+    ArchitectStrategy,
     CouncilVerdict,
     CurriculumLevel,
     CurriculumStepStatus,
@@ -149,6 +151,63 @@ class LocalSkillsKnowledgeProvider:
         self.expert_id = expert_id
         self.role = role
         self.source_backend = "aci_skills_sqlite"
+
+    @staticmethod
+    def _ensure_telemetry_tables(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS anti_patterns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL,
+                failure_signature TEXT NOT NULL,
+                avoid_rule TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS skill_metrics (
+                skill_id INTEGER PRIMARY KEY,
+                times_used INTEGER NOT NULL DEFAULT 0,
+                times_passed INTEGER NOT NULL DEFAULT 0,
+                last_verified TEXT NOT NULL
+            )
+            """
+        )
+
+    def record_anti_pattern(self, domain: str, failure_signature: str, avoid_rule: str) -> int:
+        db_path = self.repo_root / ".aci" / "skills.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with sqlite3.connect(str(db_path)) as conn:
+            self._ensure_telemetry_tables(conn)
+            cur = conn.execute(
+                "INSERT INTO anti_patterns (domain, failure_signature, avoid_rule, created_at) VALUES (?, ?, ?, ?)",
+                (str(domain), str(failure_signature)[:240], str(avoid_rule)[:300], now_iso),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def record_skill_outcome(self, skill_id: int, passed: bool) -> None:
+        db_path = self.repo_root / ".aci" / "skills.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        inc_pass = 1 if passed else 0
+        with sqlite3.connect(str(db_path)) as conn:
+            self._ensure_telemetry_tables(conn)
+            conn.execute(
+                """
+                INSERT INTO skill_metrics (skill_id, times_used, times_passed, last_verified)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(skill_id) DO UPDATE SET
+                    times_used = times_used + 1,
+                    times_passed = times_passed + excluded.times_passed,
+                    last_verified = excluded.last_verified
+                """,
+                (int(skill_id), inc_pass, now_iso),
+            )
+            conn.commit()
 
     def query(
         self,
@@ -375,6 +434,142 @@ class GeminiAPIExpertProvider:
             )
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _read_core_mcp_tool_names() -> List[str]:
+    """Read core MCP tool names from gateways/mcp_server.py via AST without importing gateways (ARCH-003)."""
+    import ast
+
+    mcp_path = Path(__file__).resolve().parents[1] / "gateways" / "mcp_server.py"
+    if not mcp_path.is_file():
+        return []
+    tree = ast.parse(mcp_path.read_text(encoding="utf-8"), filename=str(mcp_path))
+    all_names: List[str] = []
+    excluded: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_TOOL_DEFINITIONS":
+            if isinstance(node.value, ast.List):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Dict):
+                        for k, v in zip(elt.keys, elt.values):
+                            if isinstance(k, ast.Constant) and k.value == "name" and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                                all_names.append(v.value)
+        elif isinstance(node, ast.ClassDef) and node.name == "CortexaMCPServer":
+            for stmt in node.body:
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "_CORE_EXCLUDED_TOOLS":
+                    if isinstance(stmt.value, ast.Call) and stmt.value.args and isinstance(stmt.value.args[0], ast.Set):
+                        for item in stmt.value.args[0].elts:
+                            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                                excluded.add(item.value)
+    return [n for n in all_names if n not in excluded]
+
+
+def build_cortexa_capability_manifest(
+    skills_db_path: Optional[str | Path] = None,
+    write_markdown_path: Optional[str | Path] = None,
+) -> str:
+    """Build an ultra-compact (<= 1,800 chars) dynamic manifest of core MCP tools, skills, and anti-patterns."""
+    core_names = _read_core_mcp_tool_names()
+    scrape_tools = [n for n in core_names if any(k in n for k in ("scrape", "crawl", "map_site", "extract", "preview"))]
+    stealth_tools = [n for n in core_names if n.startswith("stealth_")]
+    audit_tools = [n for n in core_names if any(k in n for k in ("audit_", "mine_", "cannibalization", "guard", "roas"))]
+    other_tools = [n for n in core_names if n not in set(scrape_tools + stealth_tools + audit_tools)]
+
+    db_file = Path(skills_db_path) if skills_db_path is not None else (Path.cwd() / ".aci" / "skills.db")
+    skills_list: List[str] = []
+    anti_list: List[str] = []
+    if db_file.is_file():
+        try:
+            with sqlite3.connect(str(db_file)) as conn:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "skills" in tables:
+                    for sid, sname in conn.execute(
+                        "SELECT id, name FROM skills WHERE l_eval = 1 ORDER BY id DESC LIMIT 5"
+                    ).fetchall():
+                        skills_list.append(f"#{sid}:{str(sname)[:38]}")
+                if "anti_patterns" in tables:
+                    for dom, rule in conn.execute(
+                        "SELECT domain, avoid_rule FROM anti_patterns ORDER BY id DESC LIMIT 3"
+                    ).fetchall():
+                        anti_list.append(f"[{dom}] {str(rule)[:70]}")
+        except sqlite3.Error as exc:
+            _logger.debug("Manifest skills.db read skipped: %s", exc)
+
+    lines = [
+        "# CORTEXA_CAPABILITIES (Core MCP + Verified Skills)",
+        f"- Scrape/Crawl: {', '.join(scrape_tools)}",
+        f"- Stealth Browser: {', '.join(stealth_tools)}",
+        f"- Auditors/SEO: {', '.join(audit_tools)}",
+        f"- Council/Ops: {', '.join(other_tools)}",
+        f"- Top Verified Skills: {', '.join(skills_list) if skills_list else 'none'}",
+        f"- Anti-Patterns: {' | '.join(anti_list) if anti_list else 'none'}",
+    ]
+    manifest = "\n".join(lines)
+    if len(manifest) > 1800:
+        manifest = manifest[:1797].rstrip() + "..."
+
+    if write_markdown_path is not None:
+        _atomic_write_text(Path(write_markdown_path), manifest + "\n")
+    return manifest
+
+
+def parse_architect_directive(
+    text: str,
+    *,
+    thread_url: str = "",
+    rounds_used: int = 1,
+) -> ArchitectDirective:
+    """Parse structured Senior Architect Use-vs-Build response into an ArchitectDirective."""
+    raw = str(text or "").strip()
+    strategy = ArchitectStrategy.HITL_REQUIRED
+    m_strat = re.search(r"STRATEGY\s*:\s*(USE_EXISTING|BUILD_NEW_TOOL|HITL_REQUIRED)", raw, re.IGNORECASE)
+    if m_strat:
+        strategy = ArchitectStrategy(m_strat.group(1).upper())
+
+    safety_rule = ""
+    m_safe = re.search(r"SAFETY_RULE\s*:\s*(.+)", raw, re.IGNORECASE)
+    if m_safe:
+        safety_rule = m_safe.group(1).strip()
+
+    proof_cmd = ""
+    m_proof = re.search(r"PROOF_COMMAND\s*:\s*(.+)", raw, re.IGNORECASE)
+    if m_proof:
+        proof_cmd = m_proof.group(1).strip().strip("`")
+
+    steps: List[str] = []
+    in_plan = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if re.match(r"^ACTION_PLAN\s*:", stripped, re.IGNORECASE):
+            in_plan = True
+            inline = stripped.split(":", 1)[1].strip()
+            if inline:
+                steps.append(inline)
+            continue
+        if in_plan:
+            if re.match(r"^(STRATEGY|SAFETY_RULE|PROOF_COMMAND)\s*:", stripped, re.IGNORECASE):
+                in_plan = False
+                continue
+            cleaned = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", stripped).strip()
+            if cleaned:
+                steps.append(cleaned)
+
+    return ArchitectDirective(
+        strategy=strategy,
+        safety_rule=safety_rule or "Enforce read-only verification and zero-mock tests.",
+        action_steps=tuple(steps[:8]),
+        proof_command=proof_cmd or "pytest -q",
+        thread_url=thread_url,
+        rounds_used=max(1, int(rounds_used)),
+        raw_summary=raw[:800],
+    )
+
+
 class GeminiWebTutorProvider:
     """Connects to Gemini Web via aci-gate CortexaGeminiWebBridge (automatically reusing SharedChromeCDPHub)."""
 
@@ -390,13 +585,70 @@ class GeminiWebTutorProvider:
         response_timeout_ms: int = 90_000,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.chrome_profile_dir = Path(chrome_profile_dir) if chrome_profile_dir else Path(r"E:\aci-gate\chrome-profile")
+        env_profile = os.environ.get("CORTEXA_CHROME_PROFILE", "").strip()
+        if chrome_profile_dir is not None:
+            self.chrome_profile_dir = Path(chrome_profile_dir)
+        elif env_profile:
+            self.chrome_profile_dir = Path(env_profile)
+        else:
+            self.chrome_profile_dir = Path.home() / ".cortexa" / "chrome_profile"
         self.target_url = target_url
         self.expert_id = expert_id
         self.role = role
         self.source_backend = "gemini_web_cdp"
         self.headless = bool(headless)
         self.response_timeout_ms = int(response_timeout_ms)
+
+    @property
+    def threads_file(self) -> Path:
+        return self.repo_root / ".aci" / "gemini_threads.json"
+
+    def load_threads(self) -> Dict[str, str]:
+        if not self.threads_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.threads_file.read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            _logger.debug("Could not read %s: %s", self.threads_file, exc)
+            return {}
+
+    def save_thread(self, ticket_id: str, chat_url: str) -> None:
+        if not ticket_id or not chat_url:
+            return
+        threads = self.load_threads()
+        threads[str(ticket_id)] = str(chat_url)
+        _atomic_write_text(self.threads_file, json.dumps(threads, indent=2, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    async def wait_for_dom_stream_complete(page: Any, *, timeout_ms: int = 90_000) -> str:
+        """Wait for Gemini DOM stream completion using wait_for_function without magic sleeps."""
+        await page.wait_for_function(
+            """() => {
+                const stopBtn = document.querySelector('button[aria-label*="Stop"], button[data-testid*="stop"]');
+                if (stopBtn && stopBtn.offsetParent !== null) return false;
+                const nodes = document.querySelectorAll('message-content, model-response, .model-response-text');
+                if (!nodes.length) return false;
+                const txt = (nodes[nodes.length - 1].innerText || '').trim();
+                if (!txt) return false;
+                if (window.__cortexaLastGeminiTxt === txt) {
+                    window.__cortexaStableTicks = (window.__cortexaStableTicks || 0) + 1;
+                    return window.__cortexaStableTicks >= 2;
+                }
+                window.__cortexaLastGeminiTxt = txt;
+                window.__cortexaStableTicks = 0;
+                return false;
+            }""",
+            timeout=int(timeout_ms),
+        )
+        return str(
+            await page.evaluate(
+                """() => {
+                    const nodes = document.querySelectorAll('message-content, model-response, .model-response-text');
+                    return nodes.length ? (nodes[nodes.length - 1].innerText || '').trim() : '';
+                }"""
+            )
+        )
 
     def query(
         self,
@@ -405,6 +657,8 @@ class GeminiWebTutorProvider:
         domain: ExpertDomain,
         notebook_id: Optional[str],
         context_snippets: Sequence[str],
+        ticket_id: Optional[str] = None,
+        new_thread: Optional[bool] = None,
     ) -> ExpertOpinion:
         t0 = time.perf_counter()
         try:
@@ -421,24 +675,32 @@ class GeminiWebTutorProvider:
                 error_detail=f"aci_gate package unavailable: {exc}",
             )
 
+        threads = self.load_threads() if ticket_id else {}
+        saved_url = threads.get(str(ticket_id)) if ticket_id else None
+        effective_url = saved_url if (saved_url and new_thread is not True) else self.target_url
+        use_new_thread = bool(new_thread) if new_thread is not None else (not bool(saved_url))
+
         ctx_block = "\n".join(context_snippets[:3])
         prompt = f"[ROLE: {self.role} | DOMAIN: {domain.value}]\n{ctx_block}\n\n{question}"
         try:
             with CortexaGeminiWebBridge(
                 self.repo_root,
                 chrome_profile_dir=self.chrome_profile_dir,
-                target_url=self.target_url,
+                target_url=effective_url,
                 headless=self.headless,
                 response_timeout_ms=self.response_timeout_ms,
             ) as bridge:
-                reply = bridge.chat_turn(prompt, new_thread=True)
+                reply = bridge.chat_turn(prompt, new_thread=use_new_thread)
+                active_url = str(getattr(bridge, "current_url", "") or getattr(bridge, "target_url", effective_url))
+                if ticket_id and active_url:
+                    self.save_thread(str(ticket_id), active_url)
             return ExpertOpinion(
                 expert_id=self.expert_id,
                 role=self.role,
                 domain=domain,
                 source_backend=self.source_backend,
                 response_text=reply,
-                citations=(f"gemini_web:{self.target_url}",),
+                citations=(f"gemini_web:{active_url}",),
                 risk_flags=extract_risk_flags(reply),
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
                 degraded=False,
@@ -735,6 +997,104 @@ class MultiExpertCouncil:
             synthesized_markdown="\n".join(md_lines),
             decided_at_ts=decided_ts,
         )
+
+    def consult_senior_architect(
+        self,
+        goal: str,
+        *,
+        context: str = "",
+        ticket_id: Optional[str] = None,
+        max_rounds: int = 3,
+        domain: str | ExpertDomain = ExpertDomain.BACKEND_ARCH,
+        skills_db_path: Optional[str | Path] = None,
+    ) -> ArchitectDirective:
+        """Run the Use-vs-Build protocol (max 3 rounds), sending the manifest only in Round 1."""
+        rounds_cap = max(1, min(3, int(max_rounds)))
+        resolved_domain = parse_expert_domain(domain)
+        manifest = build_cortexa_capability_manifest(skills_db_path=skills_db_path)
+
+        primary = next(
+            (p for p in self.providers if isinstance(p, GeminiWebTutorProvider)),
+            self.providers[0] if self.providers else None,
+        )
+        if primary is None:
+            return ArchitectDirective(
+                strategy=ArchitectStrategy.HITL_REQUIRED,
+                safety_rule="No expert provider configured; require human architect review.",
+                action_steps=("Configure GeminiWebTutorProvider or LocalSkillsKnowledgeProvider.",),
+                proof_command="pytest -q",
+                rounds_used=1,
+            )
+
+        format_spec = (
+            "Respond in <= 250 words using EXACT headers:\n"
+            "STRATEGY: USE_EXISTING | BUILD_NEW_TOOL | HITL_REQUIRED\n"
+            "SAFETY_RULE: <one concrete guardrail>\n"
+            "ACTION_PLAN:\n- <step 1>\n- <step 2>\n"
+            "PROOF_COMMAND: <single pytest/python command>"
+        )
+
+        last_directive = ArchitectDirective(
+            strategy=ArchitectStrategy.HITL_REQUIRED,
+            safety_rule="Provider did not return a valid directive.",
+            action_steps=(),
+            proof_command="pytest -q",
+            rounds_used=1,
+        )
+        for rnd in range(1, rounds_cap + 1):
+            if rnd == 1:
+                prompt = f"{manifest}\n\nGOAL: {goal}\nCONTEXT: {context[:600]}\n\n{format_spec}"
+                snippets: Tuple[str, ...] = (manifest,)
+            else:
+                prompt = (
+                    f"Round {rnd} refinement for GOAL: {goal}\n"
+                    f"Previous response lacked actionable steps or strategy. {format_spec}"
+                )
+                snippets = (f"Round {rnd} follow-up in same thread",)
+
+            if isinstance(primary, GeminiWebTutorProvider):
+                op = primary.query(
+                    question=prompt,
+                    domain=resolved_domain,
+                    notebook_id=None,
+                    context_snippets=snippets,
+                    ticket_id=ticket_id,
+                    new_thread=(rnd == 1 and not bool(ticket_id and primary.load_threads().get(str(ticket_id)))),
+                )
+            else:
+                op = primary.query(
+                    question=prompt,
+                    domain=resolved_domain,
+                    notebook_id=None,
+                    context_snippets=snippets,
+                )
+
+            thread_url = ""
+            for cit in op.citations:
+                if cit.startswith("gemini_web:"):
+                    thread_url = cit.split("gemini_web:", 1)[1]
+                    break
+            if op.degraded:
+                last_directive = ArchitectDirective(
+                    strategy=ArchitectStrategy.HITL_REQUIRED,
+                    safety_rule=op.error_detail or "Architect provider degraded.",
+                    action_steps=("Inspect provider connectivity or run offline tests.",),
+                    proof_command="pytest -q",
+                    thread_url=thread_url,
+                    rounds_used=rnd,
+                    raw_summary=op.error_detail or "",
+                )
+                break
+
+            last_directive = parse_architect_directive(
+                op.response_text,
+                thread_url=thread_url,
+                rounds_used=rnd,
+            )
+            if last_directive.action_steps and last_directive.strategy != ArchitectStrategy.HITL_REQUIRED:
+                return last_directive
+
+        return last_directive
 
 
 def default_agency_curriculum() -> Tuple[CurriculumLevel, ...]:

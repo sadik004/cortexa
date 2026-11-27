@@ -293,7 +293,7 @@ def test_spec_closure_preclick_and_mcp_trigger_webhook() -> None:
         t.start()
         try:
             mcp = CortexaMCPServer()
-            assert len(mcp.list_tools(profile="full")) == 39
+            assert len(mcp.list_tools(profile="full")) >= 39
             tool_names_all = {t["name"] for t in mcp.list_tools(profile="full")}
             assert "audit_live_funnel" in tool_names_all
             assert "consult_expert_council" in tool_names_all

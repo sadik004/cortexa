@@ -526,6 +526,23 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "consult_senior_architect",
+        "description": "Runs Use-vs-Build Senior Architect protocol (Web Gemini / skills) and returns ArchitectDirective.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string"},
+                "context": {"type": "string"},
+                "ticket_id": {"type": "string"},
+                "max_rounds": {"type": "integer", "default": 3},
+                "use_gemini_web": {"type": "boolean", "default": True},
+                "headless": {"type": "boolean", "default": False},
+                "repo_root": {"type": "string"},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
         "name": "audit_campaign_roas",
         "description": "HITL read-only exact Decimal Campaign ROAS, Break-Even CPA, MER, AD_FATIGUE, LEARNING_LIMITED, and WASTED_SPEND_BLEED auditor for Meta/Google Ads Insights CSV/JSON rows. Never mutates live ad spend.",
         "inputSchema": {
@@ -1169,6 +1186,38 @@ class CortexaMCPServer:
             council = MultiExpertCouncil(providers)
             verdict = council.consult(question, domain=domain, debate_rounds=debate_rounds)
             return self._text_result(verdict.to_dict(include_raw_opinions=include_raw))
+
+        if name == "consult_senior_architect":
+            from cortexa.brain.expert_council import (
+                GeminiWebTutorProvider,
+                LocalSkillsKnowledgeProvider,
+                MultiExpertCouncil,
+            )
+
+            goal = str(args.get("goal", "")).strip()
+            if not goal:
+                raise ValueError("consult_senior_architect requires a non-empty 'goal'.")
+            context = str(args.get("context", ""))
+            ticket_id = str(args["ticket_id"]) if args.get("ticket_id") else None
+            max_rounds = int(args.get("max_rounds", 3))
+            repo_root = Path(str(args.get("repo_root") or Path.cwd())).resolve()
+            providers: List[Any] = []
+            if bool(args.get("use_gemini_web", True)):
+                providers.append(
+                    GeminiWebTutorProvider(
+                        repo_root,
+                        headless=bool(args.get("headless", False)),
+                    )
+                )
+            providers.append(LocalSkillsKnowledgeProvider(repo_root))
+            council = MultiExpertCouncil(providers)
+            directive = council.consult_senior_architect(
+                goal,
+                context=context,
+                ticket_id=ticket_id,
+                max_rounds=max_rounds,
+            )
+            return self._text_result(directive.to_dict())
 
         if name == "audit_campaign_roas":
             from cortexa.brain.campaign_roas_auditor import CampaignRoasFatigueEngine

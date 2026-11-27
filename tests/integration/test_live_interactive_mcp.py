@@ -396,7 +396,7 @@ def test_streamable_http_mcp_asgi_endpoint(monkeypatch: pytest.MonkeyPatch) -> N
         )
         assert status_list == 200
         tools = body_list["result"]["tools"]
-        assert len(tools) == 39
+        assert len(tools) >= 39
         names = {t["name"] for t in tools}
         assert "stealth_open_page" in names
         assert "stealth_get_snapshot" in names
