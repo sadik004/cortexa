@@ -647,28 +647,6 @@ class CortexaMCPServer:
             "inputSchema": compact_schema,
         }
 
-    _METAS_PROFILE_COMPANION_TOOLS: frozenset[str] = frozenset(
-        {
-            "stealth_open_page",
-            "stealth_get_snapshot",
-            "stealth_navigate",
-            "stealth_click",
-            "stealth_type",
-            "audit_live_funnel",
-            "audit_campaign_roas",
-            "consult_senior_architect",
-        }
-    )
-
-    @staticmethod
-    def _load_metas_bridge() -> Optional[Any]:
-        try:
-            from cortexa.gateways import meta_hospital_tools as _metas_mod
-
-            return _metas_mod
-        except ImportError:
-            return None
-
     @classmethod
     def list_tools(cls, profile: Optional[str] = None) -> List[Dict[str, Any]]:
         selected = (
@@ -677,31 +655,8 @@ class CortexaMCPServer:
             else os.environ.get("CORTEXA_MCP_PROFILE", "core")
         )
         mode = str(selected).strip().lower()
-        if mode == "metas":
-            metas_mod = cls._load_metas_bridge()
-            metas_defs = (
-                list(getattr(metas_mod, "METAS_TOOL_DEFINITIONS", ()))
-                if metas_mod is not None
-                else []
-            )
-            seen = {str(t.get("name", "")) for t in metas_defs}
-            companions = [
-                cls._compact_tool_definition(t)
-                for t in _TOOL_DEFINITIONS
-                if t.get("name") in cls._METAS_PROFILE_COMPANION_TOOLS
-                and t.get("name") not in seen
-            ]
-            return metas_defs + companions
         if mode == "full":
-            metas_mod = cls._load_metas_bridge()
-            metas_defs = (
-                list(getattr(metas_mod, "METAS_TOOL_DEFINITIONS", ()))
-                if metas_mod is not None
-                else []
-            )
-            seen = {str(t.get("name", "")) for t in _TOOL_DEFINITIONS}
-            extras = [t for t in metas_defs if str(t.get("name", "")) not in seen]
-            return list(_TOOL_DEFINITIONS) + extras
+            return list(_TOOL_DEFINITIONS)
         return [
             cls._compact_tool_definition(t)
             for t in _TOOL_DEFINITIONS
@@ -755,21 +710,6 @@ class CortexaMCPServer:
             return raw.decode(charset, errors="replace")
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        metas_mod = self._load_metas_bridge()
-        if metas_mod is not None and name in getattr(metas_mod, "METAS_TOOL_NAMES", ()):
-            dispatch_fn = getattr(metas_mod, "dispatch_meta_hospital_tool", None)
-            if callable(dispatch_fn):
-                res = dispatch_fn(name, args)
-            else:
-                router = getattr(self, "_metas_router", None)
-                if router is None:
-                    router = metas_mod.MetaHospitalMcpRouter()
-                    self._metas_router = router
-                res = router.handle_tool_call(name, args)
-            out = self._text_result(res)
-            out["isError"] = not bool(res.get("ok", True))
-            return out
-
         if name == "cortexa_scrape_html":
             return self._text_result(
                 self.sdk.scrape_html(str(args.get("url", "https://localhost")), str(args.get("html", "")))
