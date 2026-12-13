@@ -14,6 +14,10 @@ from urllib.parse import urlparse
 _logger = logging.getLogger(__name__)
 
 
+class BulkheadTimeoutError(TimeoutError):
+    """Raised when TieredConcurrencyBulkhead rejects a slot acquisition due to saturation."""
+
+
 class TieredConcurrencyBulkhead:
     """Hierarchical concurrency bulkhead separating lightweight network tiers from heavy browser tiers."""
 
@@ -67,16 +71,24 @@ class TieredConcurrencyBulkhead:
         is_browser = self._is_browser_tier(tier)
         sem = browser_sem if is_browser else net_sem
 
-        try:
-            await asyncio.wait_for(sem.acquire(), timeout=float(timeout))
-        except asyncio.TimeoutError as exc:
-            with self._metrics_lock:
-                self.rejected_timeouts += 1
-            raise TimeoutError(
-                f"Bulkhead concurrency cap reached for {'browser' if is_browser else 'network'} tier={tier}"
-            ) from exc
+        acquired = False
+        counted = False
+
+        async def _acquire() -> None:
+            nonlocal acquired
+            await sem.acquire()
+            acquired = True
 
         try:
+            try:
+                await asyncio.wait_for(_acquire(), timeout=float(timeout))
+            except asyncio.TimeoutError as exc:
+                with self._metrics_lock:
+                    self.rejected_timeouts += 1
+                raise BulkheadTimeoutError(
+                    f"Bulkhead concurrency cap reached for {'browser' if is_browser else 'network'} tier={tier}"
+                ) from exc
+
             with self._metrics_lock:
                 if is_browser:
                     self.active_browser += 1
@@ -86,16 +98,19 @@ class TieredConcurrencyBulkhead:
                     self.active_network += 1
                     if self.active_network > self.peak_network:
                         self.peak_network = self.active_network
+                counted = True
             yield
         finally:
             try:
-                with self._metrics_lock:
-                    if is_browser:
-                        self.active_browser = max(0, self.active_browser - 1)
-                    else:
-                        self.active_network = max(0, self.active_network - 1)
+                if counted:
+                    with self._metrics_lock:
+                        if is_browser:
+                            self.active_browser = max(0, self.active_browser - 1)
+                        else:
+                            self.active_network = max(0, self.active_network - 1)
             finally:
-                sem.release()
+                if acquired:
+                    sem.release()
 
     def get_metrics(self) -> Dict[str, int]:
         with self._metrics_lock:
@@ -352,7 +367,7 @@ class FourTierAcquisitionRouter:
                         "attempted_tiers": attempted,
                         "backoff_delay_s": self.compute_full_jitter_delay(idx),
                     }
-            except TimeoutError:
+            except BulkheadTimeoutError:
                 raise
             except Exception as exc:
                 _logger.warning("Async transport tier %s failed for %s: %s", tier, url, exc)
@@ -369,10 +384,13 @@ class FourTierAcquisitionRouter:
     ) -> Callable[[str], Any]:
         """Creates an async escalation handler executing a headful browser fetch with optional light human-scroll settle."""
         async def _headful_handler(target_url: str) -> Dict[str, Any]:
-            prov = browser_provider
-            if prov is None:
-                from cortexa.providers.live_providers import PlaywrightBrowserPoolProvider
-                prov = PlaywrightBrowserPoolProvider(headless=False, settle_scroll=settle_scroll)
-            return await prov.fetch_page(target_url)
+            if browser_provider is not None:
+                return await browser_provider.fetch_page(target_url)
+            from cortexa.providers.live_providers import PlaywrightBrowserPoolProvider
+            prov = PlaywrightBrowserPoolProvider(headless=False, settle_scroll=settle_scroll)
+            try:
+                return await prov.fetch_page(target_url)
+            finally:
+                await prov.close()
 
         return _headful_handler

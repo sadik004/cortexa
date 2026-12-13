@@ -86,13 +86,24 @@ def _rollback_quietly(conn: Any, context: str) -> None:
         logger.debug("Rollback skipped during %s: %s", context, rb_exc)
 
 
+def _pg_rollback_quietly(conn: Any, context: str) -> None:
+    try:
+        if conn is not None and hasattr(conn, "rollback"):
+            conn.rollback()
+    except Exception as rb_exc:
+        logger.debug("Postgres rollback skipped during %s: %s", context, rb_exc)
+
+
 class BaseTaskQueue(ABC):
     """Abstract interface defining standard lifecycle and lease operations for all task queue backends."""
 
     def __init__(self, lease_timeout_sec: float = 60.0) -> None:
-        if float(lease_timeout_sec) <= 0.0:
-            raise ValueError(f"lease_timeout_sec must be > 0, got {lease_timeout_sec}")
-        self.lease_timeout_sec = float(lease_timeout_sec)
+        import math
+
+        lt = float(lease_timeout_sec)
+        if not (math.isfinite(lt) and lt > 0.0):
+            raise ValueError(f"lease_timeout_sec must be finite and > 0, got {lease_timeout_sec}")
+        self.lease_timeout_sec = lt
 
     @abstractmethod
     def init_queue(self) -> None:
@@ -153,7 +164,7 @@ class SQLiteTaskQueue(BaseTaskQueue):
             db_path = db_path[len("sqlite:///") :]
         self.db_path = db_path
         self.timeout = float(timeout)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         if auto_init:
             self.init_queue()
 
@@ -258,40 +269,83 @@ class SQLiteTaskQueue(BaseTaskQueue):
 
     def fail_task(self, task_id: Union[int, str], max_retries: int = 3) -> None:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=self.timeout, check_same_thread=False)
-            try:
-                row = conn.execute("SELECT status FROM tasks WHERE id=?", (int(task_id),)).fetchone()
-                if not row:
+            for attempt_idx in range(3):
+                conn = sqlite3.connect(
+                    self.db_path,
+                    timeout=self.timeout,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA busy_timeout=30000;")
+                    conn.execute("BEGIN IMMEDIATE;")
+                    row = conn.execute("SELECT status FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+                    if not row:
+                        conn.execute("COMMIT;")
+                        return
+                    attempt = _extract_retry_count(str(row[0] or "")) + 1
+                    if attempt >= max_retries:
+                        conn.execute("UPDATE tasks SET status='failed', leased_until=0.0 WHERE id=?", (int(task_id),))
+                    else:
+                        conn.execute(
+                            "UPDATE tasks SET status=?, leased_until=0.0 WHERE id=?",
+                            (f"retry:{attempt}", int(task_id)),
+                        )
+                    conn.execute("COMMIT;")
                     return
-                attempt = _extract_retry_count(str(row[0] or "")) + 1
-                if attempt >= max_retries:
-                    conn.execute("UPDATE tasks SET status='failed', leased_until=0.0 WHERE id=?", (int(task_id),))
-                else:
-                    conn.execute(
-                        "UPDATE tasks SET status=?, leased_until=0.0 WHERE id=?",
-                        (f"retry:{attempt}", int(task_id)),
-                    )
-                conn.commit()
-            finally:
-                conn.close()
+                except sqlite3.OperationalError as exc:
+                    _rollback_quietly(conn, "fail_task.OperationalError")
+                    if "locked" in str(exc).lower() and attempt_idx < 2:
+                        continue
+                    raise
+                except Exception:
+                    _rollback_quietly(conn, "fail_task.Exception")
+                    raise
+                finally:
+                    conn.close()
 
     def heartbeat_task(self, task_id: Union[int, str], extend_sec: Optional[float] = None) -> bool:
+        import math
+
         duration = self.lease_timeout_sec if extend_sec is None else float(extend_sec)
+        if not (math.isfinite(duration) and duration > 0.0):
+            raise ValueError(f"extend_sec must be finite and > 0, got {extend_sec!r}")
         new_expiry = time.time() + duration
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=self.timeout, check_same_thread=False)
-            try:
-                row = conn.execute("SELECT status FROM tasks WHERE id=?", (int(task_id),)).fetchone()
-                if not row:
-                    return False
-                status = str(row[0] or "")
-                if not (status == "running" or status.startswith("running:")):
-                    return False
-                conn.execute("UPDATE tasks SET leased_until=? WHERE id=?", (new_expiry, int(task_id)))
-                conn.commit()
-                return True
-            finally:
-                conn.close()
+            for attempt_idx in range(3):
+                conn = sqlite3.connect(
+                    self.db_path,
+                    timeout=self.timeout,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA busy_timeout=30000;")
+                    conn.execute("BEGIN IMMEDIATE;")
+                    row = conn.execute("SELECT status FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+                    if not row:
+                        conn.execute("COMMIT;")
+                        return False
+                    status = str(row[0] or "")
+                    if not (status == "running" or status.startswith("running:")):
+                        conn.execute("COMMIT;")
+                        return False
+                    conn.execute("UPDATE tasks SET leased_until=? WHERE id=?", (new_expiry, int(task_id)))
+                    conn.execute("COMMIT;")
+                    return True
+                except sqlite3.OperationalError as exc:
+                    _rollback_quietly(conn, "heartbeat_task.OperationalError")
+                    if "locked" in str(exc).lower() and attempt_idx < 2:
+                        continue
+                    raise
+                except Exception:
+                    _rollback_quietly(conn, "heartbeat_task.Exception")
+                    raise
+                finally:
+                    conn.close()
+        return False
 
     def reclaim_expired_leases(self, max_retries: int = 3) -> int:
         now = time.time()
@@ -363,22 +417,26 @@ class RedisTaskQueue(BaseTaskQueue):
     local prefix = ARGV[1]
     local now_str = ARGV[2]
     local leased_until = ARGV[3] or "0.0"
-    local popped = redis.call('ZPOPMIN', pending_key, 1)
-    if #popped == 0 then
-        return nil
+    while true do
+        local popped = redis.call('ZPOPMIN', pending_key, 1)
+        if #popped == 0 then
+            return nil
+        end
+        local task_id = popped[1]
+        local task_hash = prefix .. task_id
+        local curr_status = redis.call('HGET', task_hash, 'status') or 'pending'
+        if curr_status ~= 'completed' and not string.match(curr_status, '^failed') then
+            local new_status = 'running'
+            local retry_num = string.match(curr_status, '^retry:(%d+)$')
+            if retry_num then
+                new_status = 'running:' .. retry_num
+            end
+            redis.call('HSET', task_hash, 'status', new_status, 'started_at', now_str, 'leased_until', leased_until)
+            local url = redis.call('HGET', task_hash, 'url') or ''
+            local op = redis.call('HGET', task_hash, 'operation') or ''
+            return {task_id, url, op, new_status}
+        end
     end
-    local task_id = popped[1]
-    local task_hash = prefix .. task_id
-    local curr_status = redis.call('HGET', task_hash, 'status') or 'pending'
-    local new_status = 'running'
-    local retry_num = string.match(curr_status, '^retry:(%d+)$')
-    if retry_num then
-        new_status = 'running:' .. retry_num
-    end
-    redis.call('HSET', task_hash, 'status', new_status, 'started_at', now_str, 'leased_until', leased_until)
-    local url = redis.call('HGET', task_hash, 'url') or ''
-    local op = redis.call('HGET', task_hash, 'operation') or ''
-    return {task_id, url, op, new_status}
     """
 
     def __init__(
@@ -468,7 +526,10 @@ class RedisTaskQueue(BaseTaskQueue):
             if int(removed or 0) == 1:
                 task_key = self._task_key(task_id)
                 data = self._client.hgetall(task_key)
-                prev_retries = _extract_retry_count(str(data.get("status", "pending")))
+                raw_status = str(data.get("status", "pending"))
+                if raw_status == "completed" or raw_status.startswith("failed"):
+                    continue
+                prev_retries = _extract_retry_count(raw_status)
                 new_status = f"running:{prev_retries}" if prev_retries > 0 else "running"
                 self._client.hset(
                     task_key,
@@ -486,14 +547,16 @@ class RedisTaskQueue(BaseTaskQueue):
         return None
 
     def complete_task(self, task_id: Union[int, str]) -> None:
-        self._client.hset(
-            self._task_key(task_id),
-            mapping={
-                "status": "completed",
-                "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "leased_until": "0.0",
-            },
-        )
+        with self._lock:
+            self._client.zrem(self._pending_zset, str(task_id))
+            self._client.hset(
+                self._task_key(task_id),
+                mapping={
+                    "status": "completed",
+                    "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "leased_until": "0.0",
+                },
+            )
 
     def fail_task(self, task_id: Union[int, str], max_retries: int = 3) -> None:
         with self._lock:
@@ -501,21 +564,32 @@ class RedisTaskQueue(BaseTaskQueue):
             data = self._client.hgetall(task_key)
             if not data:
                 return
+            curr_status = str(data.get("status", ""))
+            if curr_status == "completed" or curr_status.startswith("failed"):
+                return
             retries = int(data.get("retries", 0)) + 1
             priority = float(data.get("priority", 0))
             if retries >= max_retries:
+                self._client.zrem(self._pending_zset, str(task_id))
                 self._client.hset(
                     task_key,
                     mapping={"status": "failed", "retries": str(retries), "leased_until": "0.0"},
                 )
             else:
-                self._client.hset(
+                pipe = self._client.pipeline()
+                pipe.hset(
                     task_key,
                     mapping={"status": f"retry:{retries}", "retries": str(retries), "leased_until": "0.0"},
                 )
-                self._client.zadd(self._pending_zset, {str(task_id): -priority})
+                pipe.zadd(self._pending_zset, {str(task_id): -priority})
+                pipe.execute()
 
     def heartbeat_task(self, task_id: Union[int, str], extend_sec: Optional[float] = None) -> bool:
+        import math
+
+        duration = self.lease_timeout_sec if extend_sec is None else float(extend_sec)
+        if not (math.isfinite(duration) and duration > 0.0):
+            raise ValueError(f"extend_sec must be finite and > 0, got {extend_sec!r}")
         with self._lock:
             task_key = self._task_key(task_id)
             data = self._client.hgetall(task_key)
@@ -524,7 +598,6 @@ class RedisTaskQueue(BaseTaskQueue):
             status = str(data.get("status", ""))
             if not (status == "running" or status.startswith("running:")):
                 return False
-            duration = self.lease_timeout_sec if extend_sec is None else float(extend_sec)
             self._client.hset(task_key, "leased_until", str(time.time() + duration))
             return True
 
@@ -558,7 +631,8 @@ class RedisTaskQueue(BaseTaskQueue):
                     retries = max(_extract_retry_count(status), int(data.get("retries", 0) or 0)) + 1
                     priority = float(data.get("priority", 0) or 0)
                     if retries < max_retries:
-                        self._client.hset(
+                        pipe = self._client.pipeline()
+                        pipe.hset(
                             task_key,
                             mapping={
                                 "status": f"retry:{retries}",
@@ -566,8 +640,10 @@ class RedisTaskQueue(BaseTaskQueue):
                                 "leased_until": "0.0",
                             },
                         )
-                        self._client.zadd(self._pending_zset, {tid: -priority})
+                        pipe.zadd(self._pending_zset, {tid: -priority})
+                        pipe.execute()
                     else:
+                        self._client.zrem(self._pending_zset, tid)
                         self._client.hset(
                             task_key,
                             mapping={
@@ -605,7 +681,7 @@ class PostgresTaskQueue(BaseTaskQueue):
         super().__init__(lease_timeout_sec=lease_timeout_sec)
         self.uri = uri
         self.kwargs = kwargs
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         resolved_pool = conn_pool if conn_pool is not None else pool
         if resolved_pool is not None:
             self._pool = resolved_pool
@@ -615,27 +691,32 @@ class PostgresTaskQueue(BaseTaskQueue):
             self._pool = None
 
     def _get_connection(self) -> Any:
-        if self._pool is None:
-            self._pool = psycopg2_pool.ThreadedConnectionPool(1, 10, self.uri, **self.kwargs)
-        return self._pool.getconn()
+        with self._lock:
+            if self._pool is None:
+                self._pool = psycopg2_pool.ThreadedConnectionPool(1, 10, self.uri, **self.kwargs)
+            return self._pool.getconn()
 
     def _release_connection(self, conn: Any) -> None:
         if self._pool is not None and conn is not None:
             self._pool.putconn(conn)
 
     def init_queue(self) -> None:
-        conn = self._get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(POSTGRES_TASK_QUEUE_SCHEMA)
-            conn.commit()
-        finally:
-            self._release_connection(conn)
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(POSTGRES_TASK_QUEUE_SCHEMA)
+                conn.commit()
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.init_queue")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def push_task(self, url: str, operation: str, priority: int = 0) -> int:
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 with conn.cursor() as cur:
                     cur.execute(
                         "INSERT INTO tasks (url, operation, priority, leased_until)"
@@ -645,13 +726,16 @@ class PostgresTaskQueue(BaseTaskQueue):
                     task_id = cur.fetchone()[0]
                 conn.commit()
                 return int(task_id)
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.push_task")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def pop_task(self) -> Optional[Dict[str, Any]]:
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT id, url, operation, status "
@@ -675,30 +759,37 @@ class PostgresTaskQueue(BaseTaskQueue):
                     )
                 conn.commit()
                 return {"id": int(task_id), "url": url, "operation": operation, "retries": prev_retries}
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.pop_task")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def complete_task(self, task_id: Union[int, str]) -> None:
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE tasks SET status='completed', completed_at=NOW(), leased_until=0.0 WHERE id=%s;",
                         (int(task_id),),
                     )
                 conn.commit()
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.complete_task")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def fail_task(self, task_id: Union[int, str], max_retries: int = 3) -> None:
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 with conn.cursor() as cur:
                     cur.execute("SELECT status FROM tasks WHERE id = %s;", (int(task_id),))
                     row = cur.fetchone()
                     if not row:
+                        conn.commit()
                         return
                     attempt = _extract_retry_count(str(row[0] or "")) + 1
                     if attempt >= max_retries:
@@ -712,15 +803,22 @@ class PostgresTaskQueue(BaseTaskQueue):
                             (f"retry:{attempt}", int(task_id)),
                         )
                 conn.commit()
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.fail_task")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def heartbeat_task(self, task_id: Union[int, str], extend_sec: Optional[float] = None) -> bool:
+        import math
+
         duration = self.lease_timeout_sec if extend_sec is None else float(extend_sec)
+        if not (math.isfinite(duration) and duration > 0.0):
+            raise ValueError(f"extend_sec must be finite and > 0, got {extend_sec!r}")
         new_leased_until = time.time() + duration
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 with conn.cursor() as cur:
                     cur.execute("SELECT status FROM tasks WHERE id = %s;", (int(task_id),))
                     row = cur.fetchone()
@@ -737,20 +835,24 @@ class PostgresTaskQueue(BaseTaskQueue):
                     )
                 conn.commit()
                 return True
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.heartbeat_task")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def reclaim_expired_leases(self, max_retries: int = 3) -> int:
         now = time.time()
-        conn = self._get_connection()
-        try:
-            with self._lock:
+        with self._lock:
+            conn = self._get_connection()
+            try:
                 reclaimed = 0
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT id, status FROM tasks "
                         "WHERE (status = 'running' OR status LIKE 'running:%%') "
-                        "AND leased_until > 0.0 AND leased_until < %s;",
+                        "AND leased_until > 0.0 AND leased_until < %s "
+                        "FOR UPDATE SKIP LOCKED;",
                         (now,),
                     )
                     rows = cur.fetchall()
@@ -769,28 +871,41 @@ class PostgresTaskQueue(BaseTaskQueue):
                         reclaimed += 1
                 conn.commit()
                 return reclaimed
-        finally:
-            self._release_connection(conn)
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.reclaim_expired_leases")
+                raise
+            finally:
+                self._release_connection(conn)
 
     def get_task_status(self, task_id: Union[int, str]) -> Optional[str]:
-        conn = self._get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT status FROM tasks WHERE id = %s;", (int(task_id),))
-                row = cur.fetchone()
-                return str(row[0]) if row else None
-        finally:
-            self._release_connection(conn)
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status FROM tasks WHERE id = %s;", (int(task_id),))
+                    row = cur.fetchone()
+                    return str(row[0]) if row else None
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.get_task_status")
+                raise
+            finally:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.get_task_status.cleanup")
+                self._release_connection(conn)
 
     def count_pending(self) -> int:
-        conn = self._get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM tasks WHERE status='pending' OR status LIKE 'retry:%%';")
-                row = cur.fetchone()
-                return int(row[0]) if row else 0
-        finally:
-            self._release_connection(conn)
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM tasks WHERE status='pending' OR status LIKE 'retry:%%';")
+                    row = cur.fetchone()
+                    return int(row[0]) if row else 0
+            except Exception:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.count_pending")
+                raise
+            finally:
+                _pg_rollback_quietly(conn, "PostgresTaskQueue.count_pending.cleanup")
+                self._release_connection(conn)
 
     def close(self) -> None:
         if self._pool is not None and hasattr(self._pool, "closeall"):
@@ -826,7 +941,7 @@ class TaskQueueRepository:
         self.default_uri = default_uri
         self.lease_timeout_sec = float(lease_timeout_sec)
         self._queues: Dict[str, BaseTaskQueue] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def get_queue(self, uri_or_path: Optional[str] = None, **kwargs: Any) -> BaseTaskQueue:
         target = uri_or_path or self.default_uri

@@ -10,10 +10,14 @@ Strictly obeys:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
+import os
+import socket
 import time
 from typing import Any, Dict, List, Optional
 import urllib.error
+from urllib.parse import urlparse
 import urllib.request
 
 from cortexa.contracts.clearance import ClearanceLease
@@ -70,16 +74,49 @@ def _normalize_proxy(proxy: Optional[str]) -> Optional[str]:
     return cleaned
 
 
+def _validate_fetch_url(url: str, *, allow_private: Optional[bool] = None) -> str:
+    clean = str(url or "").strip()
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Rejected unsafe URL scheme/host: {clean!r}")
+    eff_allow_private = (
+        allow_private
+        if allow_private is not None
+        else (os.environ.get("CORTEXA_ALLOW_PRIVATE_NET", "").strip() == "1")
+    )
+    if not eff_allow_private:
+        host = parsed.hostname.strip().lower()
+        addrs: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        try:
+            addrs.append(ipaddress.ip_address(host))
+        except ValueError:
+            try:
+                for info in socket.getaddrinfo(host, None):
+                    addrs.append(ipaddress.ip_address(info[4][0]))
+            except OSError:
+                addrs = []
+        for addr in addrs:
+            if not addr.is_global:
+                raise ValueError(f"SSRF blocked non-global target IP {addr} for URL {clean!r}")
+    return clean
+
+
 class CurlCffiNetworkProvider:
     """Tier-2 BoringSSL HTTP/2 + TLS/JA4 network provider with stdlib urllib fallback."""
+
+    _validate_fetch_url = staticmethod(_validate_fetch_url)
 
     def __init__(
         self,
         default_impersonate: str = "chrome124",
         timeout_sec: float = 15.0,
+        max_response_bytes: int = 5 * 1024 * 1024,
+        allow_private: Optional[bool] = None,
     ) -> None:
         self.default_impersonate = str(default_impersonate or "chrome124")
         self.timeout_sec = float(timeout_sec)
+        self.max_response_bytes = max(1, int(max_response_bytes))
+        self.allow_private = allow_private
 
     async def fetch(
         self,
@@ -88,6 +125,7 @@ class CurlCffiNetworkProvider:
         proxy: Optional[str] = None,
         tls_impersonate: Optional[str] = None,
     ) -> Dict[str, Any]:
+        safe_url = _validate_fetch_url(url, allow_private=self.allow_private)
         req_headers = dict(headers or {})
         eff_proxy = _normalize_proxy(proxy)
         impersonate = str(tls_impersonate or self.default_impersonate)
@@ -97,23 +135,33 @@ class CurlCffiNetworkProvider:
             proxies_map = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else None
             async with _CurlAsyncSession(impersonate=impersonate) as session:
                 resp = await session.get(
-                    url,
+                    safe_url,
                     headers=req_headers,
                     proxies=proxies_map,
                     timeout=self.timeout_sec,
                     allow_redirects=True,
                 )
+                raw_content = getattr(resp, "content", None)
+                if raw_content is not None and len(raw_content) > self.max_response_bytes:
+                    raise ValueError(
+                        f"Response size {len(raw_content)} exceeds max_response_bytes={self.max_response_bytes}"
+                    )
+                body_text = str(resp.text)
+                if len(body_text.encode("utf-8", errors="replace")) > self.max_response_bytes:
+                    raise ValueError(
+                        f"Response body exceeds max_response_bytes={self.max_response_bytes}"
+                    )
                 rtt_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
                 return {
                     "status": int(resp.status_code),
                     "headers": {str(k): str(v) for k, v in resp.headers.items()},
-                    "body": str(resp.text),
+                    "body": body_text,
                     "rtt_ms": round(rtt_ms, 3),
                     "driver": "curl_cffi",
                     "url": str(resp.url),
                 }
 
-        return await asyncio.to_thread(self._urllib_fetch, url, req_headers, eff_proxy, t0)
+        return await asyncio.to_thread(self._urllib_fetch, safe_url, req_headers, eff_proxy, t0)
 
     def _urllib_fetch(
         self,
@@ -122,15 +170,21 @@ class CurlCffiNetworkProvider:
         eff_proxy: Optional[str],
         t0: float,
     ) -> Dict[str, Any]:
+        safe_url = _validate_fetch_url(url, allow_private=self.allow_private)
         handlers: List[Any] = []
         if eff_proxy:
             handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
         opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, headers=req_headers)
+        req = urllib.request.Request(safe_url, headers=req_headers)
         try:
             with opener.open(req, timeout=self.timeout_sec) as resp:
+                raw_bytes = resp.read(self.max_response_bytes + 1)
+                if len(raw_bytes) > self.max_response_bytes:
+                    raise ValueError(
+                        f"Response size exceeds max_response_bytes={self.max_response_bytes}"
+                    )
                 charset = resp.headers.get_content_charset() or "utf-8"
-                body = resp.read().decode(charset, errors="replace")
+                body = raw_bytes.decode(charset, errors="replace")
                 rtt_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
                 return {
                     "status": int(resp.status),
@@ -141,7 +195,10 @@ class CurlCffiNetworkProvider:
                     "url": str(resp.geturl()),
                 }
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            raw_bytes = exc.read(self.max_response_bytes + 1)
+            if len(raw_bytes) > self.max_response_bytes:
+                raw_bytes = raw_bytes[: self.max_response_bytes]
+            body = raw_bytes.decode("utf-8", errors="replace")
             rtt_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
             return {
                 "status": int(exc.code),
@@ -149,7 +206,7 @@ class CurlCffiNetworkProvider:
                 "body": body,
                 "rtt_ms": round(rtt_ms, 3),
                 "driver": "urllib",
-                "url": url,
+                "url": safe_url,
             }
 
     async def close(self) -> None:
@@ -272,20 +329,25 @@ class PlaywrightBrowserPoolProvider:
             ctx_kwargs["proxy"] = {"server": eff_proxy}
 
         context = await browser.new_context(**ctx_kwargs)
-        await context.add_init_script(self._build_stealth_init_script())
+        try:
+            await context.add_init_script(self._build_stealth_init_script())
 
-        async def _route_interceptor(route: Any) -> None:
-            req = route.request
-            if self.blocker.should_block(req.url, req.resource_type):
-                await route.abort()
-            else:
-                await route.continue_()
+            async def _route_interceptor(route: Any) -> None:
+                req = route.request
+                if self.blocker.should_block(req.url, req.resource_type):
+                    await route.abort()
+                else:
+                    await route.continue_()
 
-        await context.route("**/*", _route_interceptor)
-        return context
+            await context.route("**/*", _route_interceptor)
+            return context
+        except BaseException:
+            await context.close()
+            raise
 
     async def _navigate_and_settle(self, page: Any, url: str, wait_selector: Optional[str] = None) -> Any:
-        resp = await page.goto(url, wait_until="load", timeout=self.timeout_ms)
+        safe_url = _validate_fetch_url(url, allow_private=getattr(self, "allow_private", None))
+        resp = await page.goto(safe_url, wait_until="load", timeout=self.timeout_ms)
         await page.wait_for_load_state("networkidle", timeout=self.timeout_ms)
         await page.wait_for_function("() => document.readyState === 'complete'", timeout=self.timeout_ms)
         if wait_selector:
@@ -313,7 +375,7 @@ class PlaywrightBrowserPoolProvider:
             try:
                 page = await context.new_page()
                 await self._navigate_and_settle(page, url, wait_selector=wait_selector)
-                raw_cookies = await context.cookies()
+                raw_cookies = await context.cookies([page.url])
                 has_cf = any(c.get("name") == "cf_clearance" for c in raw_cookies)
                 if not has_cf:
                     try:
@@ -323,7 +385,7 @@ class PlaywrightBrowserPoolProvider:
                                 "() => !document.title.includes('Just a moment') && !document.title.includes('Cloudflare')",
                                 timeout=min(6000, self.timeout_ms),
                             )
-                            raw_cookies = await context.cookies()
+                            raw_cookies = await context.cookies([page.url])
                     except Exception as cf_wait_err:
                         cf_wait_status = type(cf_wait_err).__name__
                         logging.getLogger(__name__).debug(f"Challenge settlement polling ended: {cf_wait_status}")

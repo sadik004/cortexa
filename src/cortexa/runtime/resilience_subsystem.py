@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 
 
-ErrorCategory = Literal["TRANSIENT_NETWORK", "RATE_LIMIT_429", "WAF_CHALLENGE", "SCHEMA_DRIFT", "FATAL_CONFIG"]
+ErrorCategory = Literal["NONE", "TRANSIENT_NETWORK", "RATE_LIMIT_429", "WAF_CHALLENGE", "SCHEMA_DRIFT", "FATAL_CONFIG"]
 
 
 
@@ -69,6 +69,10 @@ class SystemicErrorTaxonomy:
         # [AI_SLOT_START: CLASSIFY_SYSTEMIC_ERROR_TAXONOMY]
 
         msg_low = (error_message or "").lower()
+
+        if 200 <= status_code < 400 and not any(k in msg_low for k in ("validation", "schema", "selector")):
+
+            return "NONE"
 
         if status_code == 429 or "rate limit" in msg_low or "too many requests" in msg_low:
 
@@ -232,7 +236,11 @@ class DistributedIdempotencyQueue:
 
         category = self.taxonomy.classify_error(status_code=status_code, error_message=error_message)
 
-        if category == "RATE_LIMIT_429":
+        if category == "NONE":
+
+            strategy = "NO_ACTION_REQUIRED"
+
+        elif category == "RATE_LIMIT_429":
 
             strategy = "ROTATE_PROXY_AND_EXPONENTIAL_BACKOFF"
 

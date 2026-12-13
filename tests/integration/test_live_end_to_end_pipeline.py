@@ -15,11 +15,18 @@ import threading
 import time
 from typing import Any, Dict, List
 
+import pytest
+
 from cortexa.cortexa_facade import Cortexa, ScrapeOptions
 from cortexa.gateways.mcp_server import CortexaMCPServer
 from cortexa.kinematics.neuromuscular_tremor import MousePoint, generate_pre_click_stream
 from cortexa.providers.live_providers import CurlCffiNetworkProvider, PlaywrightBrowserPoolProvider
 from cortexa.transport.tier_router import FourTierAcquisitionRouter, TokenBucketRateLimiter
+
+
+@pytest.fixture(autouse=True)
+def _allow_local_test_net(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CORTEXA_ALLOW_PRIVATE_NET", "1")
 
 
 class _ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):

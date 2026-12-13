@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import logging
 
 import math
+import re
 
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -82,7 +83,16 @@ class DataQuarantineGate:
 
 
 
-    _SOFT_BLOCK_TOKENS = ("verify you are a human", "pardon our interruption", "unusual traffic", "cf-turnstile")
+    _SOFT_BLOCK_TOKENS = (
+        "verify you are a human",
+        "pardon our interruption",
+        "unusual traffic",
+        "cf-turnstile",
+        "just a moment...",
+        "_cf_chl_opt",
+        "challenge-platform",
+        "attention required! | cloudflare",
+    )
 
 
 
@@ -96,9 +106,13 @@ class DataQuarantineGate:
 
 
 
-    def evaluate_payload(self, body: str, price_value: float | None = None) -> tuple[bool, str]:
+    def evaluate_payload(self, body: str, price_value: float | None = None, status_code: int = 200) -> tuple[bool, str]:
 
         # [AI_SLOT_START: QUARANTINE_SOFT_BLOCK_AND_POISON_GATE]
+
+        if status_code in (401, 403, 429, 503):
+
+            return (False, "HTTP_CHALLENGE_STATUS")
 
         low = (body or "").strip().lower()
 
@@ -156,6 +170,8 @@ class HierarchicalRAGChunker:
 
         buf: List[str] = []
 
+        in_code_block = False
+
 
 
 
@@ -212,33 +228,45 @@ class HierarchicalRAGChunker:
 
                 continue
 
-            if line.startswith("#"):
+            if line.startswith("```") or line.startswith("~~~"):
 
-                _flush()
+                in_code_block = not in_code_block
 
-                hashes = len(line) - len(line.lstrip("#"))
+                buf.append(line)
 
-                level = max(1, min(6, hashes))
+                continue
 
-                title = line.lstrip("#").strip()
+            if not in_code_block:
 
-                h_stack[level] = title
+                m = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", line)
 
-                for deeper in [k for k in list(h_stack.keys()) if k > level]:
-
-                    del h_stack[deeper]
-
-            else:
-
-                line_toks = len(line.split())
-
-                cur_toks = sum(len(x.split()) for x in buf)
-
-                if cur_toks + line_toks > self.max_tokens and buf:
+                if m:
 
                     _flush()
 
-                buf.append(line)
+                    level = len(m.group(1))
+
+                    raw_title = m.group(2).strip()
+
+                    title = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", raw_title).strip()
+
+                    for deeper in [k for k in list(h_stack.keys()) if k >= level]:
+
+                        del h_stack[deeper]
+
+                    h_stack[level] = title
+
+                    continue
+
+            line_toks = len(line.split())
+
+            cur_toks = sum(len(x.split()) for x in buf)
+
+            if cur_toks + line_toks > self.max_tokens and buf:
+
+                _flush()
+
+            buf.append(line)
 
         _flush()
 

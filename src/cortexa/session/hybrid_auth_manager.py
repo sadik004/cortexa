@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote as _url_quote, urlparse
 
 from cortexa.contracts.exceptions import CortexaError
 from cortexa.contracts.models import (
@@ -34,8 +35,12 @@ _logger = logging.getLogger(__name__)
 
 REDACTED_PLACEHOLDER = "[REDACTED_SECRET]"
 
+_BEARER_BASIC_RE = re.compile(
+    r"(?i)(\b(?:bearer|basic)\s+)([^\s,;\"']+)"
+)
+
 _SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"(?i)(\b(?:bearer|authorization|api[_-]?key|access[_-]?token|password|passwd|secret)\s*[:=]\s*)([^\s,;\"']+)"
+    r"(?i)((?:[\"']?(?:authorization|api[_-]?key|access[_-]?token|password|passwd|secret|token)[\"']?\s*[:=]\s*)(?:[\"']?))([^\"'\s,}]+)"
 )
 
 _CAPTCHA_MARKERS: Tuple[str, ...] = (
@@ -78,19 +83,65 @@ _INVALID_CREDENTIAL_MARKERS: Tuple[str, ...] = (
 )
 
 
-def verify_dotenv_gitignored(repo_root: str | Path) -> bool:
-    """Return True if `.gitignore` in `repo_root` explicitly ignores `.env`."""
-    gitignore_path = Path(repo_root).resolve() / ".gitignore"
+def _infer_git_root(start_path: Path) -> Optional[Path]:
+    resolved = start_path.resolve()
+    candidates = [resolved, *resolved.parents]
+    for parent in candidates:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def verify_dotenv_gitignored(
+    repo_root: Optional[str | Path] = None,
+    *,
+    dotenv_path: Optional[str | Path] = None,
+) -> bool:
+    """Return True if `.gitignore` in `repo_root` ignores `.env` after evaluating `!` negations."""
+    resolved_root: Optional[Path] = Path(repo_root).resolve() if repo_root is not None else None
+    if resolved_root is None and dotenv_path is not None:
+        resolved_root = _infer_git_root(Path(dotenv_path))
+    if resolved_root is None:
+        return False
+    gitignore_path = resolved_root / ".gitignore"
     if not gitignore_path.is_file():
         return False
+
+    env_patterns = {".env", "/.env", "*.env", "**/.env"}
+    ignored = False
     raw_lines = gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
     for raw in raw_lines:
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("!"):
+        if not line or line.startswith("#"):
             continue
-        if line in {".env", "/.env", "*.env", "**/.env"}:
-            return True
-    return False
+        if line.startswith("!"):
+            neg = line[1:].strip()
+            if neg in env_patterns:
+                ignored = False
+        elif line in env_patterns:
+            ignored = True
+    return ignored
+
+
+def _strip_unquoted_inline_comment(val: str) -> str:
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(val):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            escaped = True
+            continue
+        if ch in {"'", '"'}:
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None and idx > 0 and val[idx - 1].isspace():
+            return val[:idx].strip()
+    return val.strip()
 
 
 def _parse_dotenv_file(dotenv_path: Path) -> Dict[str, str]:
@@ -98,7 +149,7 @@ def _parse_dotenv_file(dotenv_path: Path) -> Dict[str, str]:
     parsed: Dict[str, str] = {}
     if not dotenv_path.is_file():
         return parsed
-    for raw_line in dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -108,7 +159,7 @@ def _parse_dotenv_file(dotenv_path: Path) -> Dict[str, str]:
             continue
         key, value = line.split("=", 1)
         clean_key = key.strip()
-        clean_val = value.strip()
+        clean_val = _strip_unquoted_inline_comment(value.strip())
         if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in {"'", '"'}:
             clean_val = clean_val[1:-1]
         if clean_key:
@@ -130,10 +181,14 @@ class DotEnvCredentialVault:
         environ: Optional[Mapping[str, str]] = None,
         enforce_gitignore: bool = True,
     ) -> None:
-        self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self._dotenv_path = Path(dotenv_path).resolve() if dotenv_path is not None else None
+        self._repo_root = (
+            Path(repo_root).resolve()
+            if repo_root is not None
+            else (_infer_git_root(self._dotenv_path) if self._dotenv_path is not None else None)
+        )
         if self._dotenv_path is not None and self._repo_root is not None and enforce_gitignore:
-            if not verify_dotenv_gitignored(self._repo_root):
+            if not verify_dotenv_gitignored(self._repo_root, dotenv_path=self._dotenv_path):
                 raise CortexaError(
                     f"Security violation: '.env' is NOT ignored in {self._repo_root / '.gitignore'}. "
                     "Add '.env' to .gitignore before loading credentials."
@@ -170,7 +225,8 @@ class DotEnvCredentialVault:
         for var_name in env_vars:
             val = self._secrets.get(var_name, "").strip()
             if val:
-                self._tracked_secret_values.add(val)
+                if len(val) >= 4:
+                    self._tracked_secret_values.add(val)
                 return var_name, val
         return None
 
@@ -189,26 +245,52 @@ class DotEnvCredentialVault:
         return user, pwd
 
     def sanitize_text(self, text: str) -> str:
-        """Scrub all tracked secret values and common credential patterns from logs/outputs."""
+        """Scrub all tracked secret values (including URL-encoded forms) and credential patterns."""
         if not text:
             return ""
         sanitized = str(text)
-        for secret in sorted(self._tracked_secret_values, key=len, reverse=True):
-            if secret and secret in sanitized:
-                sanitized = sanitized.replace(secret, REDACTED_PLACEHOLDER)
+        variants: list[str] = []
+        for secret in self._tracked_secret_values:
+            if not secret or len(secret) < 4:
+                continue
+            variants.append(secret)
+            variants.append(_url_quote(secret, safe=""))
+            variants.append(_url_quote(secret))
+        for variant in sorted(set(variants), key=len, reverse=True):
+            if variant and variant in sanitized:
+                sanitized = sanitized.replace(variant, REDACTED_PLACEHOLDER)
+        sanitized = _BEARER_BASIC_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
         sanitized = _SENSITIVE_ASSIGNMENT_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
         return sanitized
 
     def assert_no_secrets_in_prompt(self, prompt: str) -> None:
-        """Hard guard: raise CortexaError if any loaded secret appears inside an LLM prompt."""
+        """Hard guard: raise CortexaError if any loaded secret or secret pattern appears inside an LLM prompt."""
         if not prompt:
             return
         for secret in self._tracked_secret_values:
-            if secret and secret in prompt:
+            if not secret or len(secret) < 4:
+                continue
+            if (
+                secret in prompt
+                or _url_quote(secret, safe="") in prompt
+                or _url_quote(secret) in prompt
+            ):
                 raise CortexaError(
                     "Security violation: raw credential/token detected inside LLM prompt payload. "
                     "Never inject secrets into LLM prompts."
                 )
+        cleaned_prompt = re.sub(
+            r"(?i)(?:[\"']?(?:authorization|api[_-]?key|access[_-]?token|password|passwd|secret|token|bearer|basic)[\"']?\s*(?:[:=]\s*|\s+))(?:[\"']?)"
+            + re.escape(REDACTED_PLACEHOLDER)
+            + r"(?:[\"']?)",
+            "",
+            prompt,
+        ).replace(REDACTED_PLACEHOLDER, "")
+        if _BEARER_BASIC_RE.search(cleaned_prompt) or _SENSITIVE_ASSIGNMENT_RE.search(cleaned_prompt):
+            raise CortexaError(
+                "Security violation: credential/token assignment pattern detected inside LLM prompt payload. "
+                "Never inject secrets into LLM prompts."
+            )
 
     def __repr__(self) -> str:
         return (
@@ -294,8 +376,8 @@ class HybridAuthSessionManager:
                 )
 
         if profile.authenticated_url_markers:
-            lower_url = current_url.lower()
-            if any(marker.lower() in lower_url for marker in profile.authenticated_url_markers):
+            lower_path = urlparse(current_url).path.lower()
+            if any(marker.lower() in lower_path for marker in profile.authenticated_url_markers):
                 return True
 
         return False
@@ -395,8 +477,21 @@ class HybridAuthSessionManager:
             pass_loc.wait_for(state="visible", timeout=5_000)
             user_loc.fill(username)
             pass_loc.fill(password)
+            pre_submit_url = str(getattr(page, "url", "") or "")
             submit_loc.click()
-            page.wait_for_load_state("domcontentloaded", timeout=self._navigation_timeout_ms)
+            if hasattr(page, "wait_for_function"):
+                page.wait_for_function(
+                    """(prevUrl) => {
+                        if (window.location.href !== prevUrl) return true;
+                        if (!document.querySelector('input[type="password"]')) return true;
+                        const txt = (document.body && document.body.innerText) || '';
+                        return /invalid|incorrect|wrong password|authentication failed|two-factor|one-time|captcha/i.test(txt);
+                    }""",
+                    arg=pre_submit_url,
+                    timeout=self._navigation_timeout_ms,
+                )
+            else:
+                page.wait_for_load_state("domcontentloaded", timeout=self._navigation_timeout_ms)
         except Exception as exc:
             safe_err = self._vault.sanitize_text(str(exc))
             warnings.append(f"Standard form fill/submit error: {safe_err}")

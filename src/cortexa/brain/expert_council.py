@@ -9,6 +9,7 @@ Unifies:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import json
 import logging
 import os
@@ -16,9 +17,11 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 import urllib.error
+from urllib.parse import urlparse
 import urllib.request
 
 from cortexa.contracts.models import (
@@ -180,7 +183,7 @@ class LocalSkillsKnowledgeProvider:
         db_path = self.repo_root / ".aci" / "skills.db"
         db_path.parent.mkdir(parents=True, exist_ok=True)
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        with sqlite3.connect(str(db_path)) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             self._ensure_telemetry_tables(conn)
             cur = conn.execute(
                 "INSERT INTO anti_patterns (domain, failure_signature, avoid_rule, created_at) VALUES (?, ?, ?, ?)",
@@ -194,7 +197,7 @@ class LocalSkillsKnowledgeProvider:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         inc_pass = 1 if passed else 0
-        with sqlite3.connect(str(db_path)) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             self._ensure_telemetry_tables(conn)
             conn.execute(
                 """
@@ -235,30 +238,54 @@ class LocalSkillsKnowledgeProvider:
         q_tokens = {tok for tok in re.findall(r"[a-z0-9_]{3,}", f"{question} {domain.value}".lower())}
         matched_lines: List[str] = []
         citations: List[str] = []
+        anti_pattern_lines: List[str] = []
 
         try:
-            with sqlite3.connect(str(db_path)) as conn:
-                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
-                wf_col = "workflow_json" if "workflow_json" in cols else "workflow_steps_json"
-                rows = conn.execute(
-                    f"SELECT id, ticket_id, name, domain_template, {wf_col} FROM skills WHERE l_eval = 1 ORDER BY id DESC"
-                ).fetchall()
-            scored: List[Tuple[int, int, int, str, str, List[Any]]] = []
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                rows: List[Tuple[Any, ...]] = []
+                if "skills" in tables:
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
+                    wf_col = "workflow_json" if "workflow_json" in cols else "workflow_steps_json"
+                    rows = conn.execute(
+                        f"SELECT id, ticket_id, name, domain_template, {wf_col} FROM skills WHERE l_eval = 1 ORDER BY id DESC"
+                    ).fetchall()
+                metrics_map: Dict[int, Tuple[int, int]] = {}
+                if "skill_metrics" in tables:
+                    for sid, used, passed_cnt in conn.execute(
+                        "SELECT skill_id, times_used, times_passed FROM skill_metrics"
+                    ).fetchall():
+                        metrics_map[int(sid)] = (int(used or 0), int(passed_cnt or 0))
+                if "anti_patterns" in tables:
+                    for sig, rule in conn.execute(
+                        "SELECT failure_signature, avoid_rule FROM anti_patterns WHERE domain = ? ORDER BY id DESC LIMIT 3",
+                        (domain.value,),
+                    ).fetchall():
+                        anti_pattern_lines.append(f"- **Avoid ({sig})**: {rule}")
+
+            scored: List[Tuple[int, float, int, str, str, List[Any]]] = []
             for row in rows:
                 skill_id, ticket_id, name, dom_tmpl, steps_json = row
                 try:
                     steps = json.loads(steps_json)
-                except json.JSONDecodeError as exc:
+                    if not isinstance(steps, list):
+                        steps = [steps] if steps is not None else []
+                except (json.JSONDecodeError, TypeError) as exc:
                     _logger.debug("Invalid workflow_steps_json for skill %s: %s", skill_id, exc)
                     steps = []
                 blob = f"{name} {dom_tmpl} {' '.join(str(s) for s in steps)}".lower()
                 overlap = sum(1 for tok in q_tokens if tok in blob)
-                scored.append((overlap, int(skill_id), str(ticket_id), str(name), str(dom_tmpl), steps))
+                used, passed_cnt = metrics_map.get(int(skill_id), (0, 0))
+                pass_rate = (passed_cnt / used) if used > 0 else 0.5
+                scored.append((overlap, pass_rate, int(skill_id), str(ticket_id), str(name), steps))
 
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
             positive = [item for item in scored if item[0] > 0]
             top_rows = (positive if positive else scored)[:5]
-            for _overlap, skill_id, ticket_id, name, _dom_tmpl, steps in top_rows:
+            for _overlap, _pass_rate, skill_id, ticket_id, name, steps in top_rows:
                 citations.append(f"skill#{skill_id}:{ticket_id}:{name}")
                 step_preview = "; ".join(str(s) for s in steps[:3])
                 matched_lines.append(f"- **Skill #{skill_id} ({name})**: {step_preview}")
@@ -274,11 +301,14 @@ class LocalSkillsKnowledgeProvider:
                 error_detail=f"SQLite skills lookup error: {exc}",
             )
 
-        body = (
-            "Relevant verified institutional skills (L_eval=1):\n" + "\n".join(matched_lines)
-            if matched_lines
-            else "No verified skills stored yet."
-        )
+        sections: List[str] = []
+        if matched_lines:
+            sections.append("Relevant verified institutional skills (L_eval=1):\n" + "\n".join(matched_lines))
+        else:
+            sections.append("No verified skills stored yet.")
+        if anti_pattern_lines:
+            sections.append("Domain anti-patterns to avoid:\n" + "\n".join(anti_pattern_lines))
+        body = "\n\n".join(sections)
         return ExpertOpinion(
             expert_id=self.expert_id,
             role=self.role,
@@ -436,7 +466,7 @@ class GeminiAPIExpertProvider:
 
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp_path.write_text(content, encoding="utf-8")
     os.replace(tmp_path, path)
 
@@ -485,7 +515,7 @@ def build_cortexa_capability_manifest(
     anti_list: List[str] = []
     if db_file.is_file():
         try:
-            with sqlite3.connect(str(db_file)) as conn:
+            with contextlib.closing(sqlite3.connect(str(db_file))) as conn:
                 tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 if "skills" in tables:
                     for sid, sname in conn.execute(
@@ -518,6 +548,18 @@ def build_cortexa_capability_manifest(
     return manifest
 
 
+def _strip_outer_markdown(val: str) -> str:
+    s = val.strip()
+    changed = True
+    while changed and s:
+        changed = False
+        for wrap in ("**", "__", "`", "*"):
+            if len(s) >= 2 * len(wrap) and s.startswith(wrap) and s.endswith(wrap):
+                s = s[len(wrap) : -len(wrap)].strip()
+                changed = True
+    return s
+
+
 def parse_architect_directive(
     text: str,
     *,
@@ -527,35 +569,41 @@ def parse_architect_directive(
     """Parse structured Senior Architect Use-vs-Build response into an ArchitectDirective."""
     raw = str(text or "").strip()
     strategy = ArchitectStrategy.HITL_REQUIRED
-    m_strat = re.search(r"STRATEGY\s*:\s*(USE_EXISTING|BUILD_NEW_TOOL|HITL_REQUIRED)", raw, re.IGNORECASE)
-    if m_strat:
-        strategy = ArchitectStrategy(m_strat.group(1).upper())
-
     safety_rule = ""
-    m_safe = re.search(r"SAFETY_RULE\s*:\s*(.+)", raw, re.IGNORECASE)
-    if m_safe:
-        safety_rule = m_safe.group(1).strip()
-
     proof_cmd = ""
-    m_proof = re.search(r"PROOF_COMMAND\s*:\s*(.+)", raw, re.IGNORECASE)
-    if m_proof:
-        proof_cmd = m_proof.group(1).strip().strip("`")
-
     steps: List[str] = []
     in_plan = False
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if re.match(r"^ACTION_PLAN\s*:", stripped, re.IGNORECASE):
-            in_plan = True
-            inline = stripped.split(":", 1)[1].strip()
-            if inline:
-                steps.append(inline)
+
+    for raw_ln in raw.splitlines():
+        line = raw_ln.strip().lstrip("#").strip()
+        if not line:
             continue
-        if in_plan:
-            if re.match(r"^(STRATEGY|SAFETY_RULE|PROOF_COMMAND)\s*:", stripped, re.IGNORECASE):
+        if ":" in line:
+            head_raw, val_raw = line.split(":", 1)
+            head_clean = head_raw.strip("*_` ").upper()
+            if head_clean == "STRATEGY":
+                val_clean = _strip_outer_markdown(val_raw.lstrip("*_ "))
+                m_strat = re.match(r"^(USE_EXISTING|BUILD_NEW_TOOL|HITL_REQUIRED)\b", val_clean, re.IGNORECASE)
+                if m_strat:
+                    strategy = ArchitectStrategy(m_strat.group(1).upper())
                 in_plan = False
                 continue
-            cleaned = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", stripped).strip()
+            if head_clean == "SAFETY_RULE":
+                safety_rule = _strip_outer_markdown(val_raw.lstrip("*_ "))
+                in_plan = False
+                continue
+            if head_clean == "PROOF_COMMAND":
+                proof_cmd = _strip_outer_markdown(val_raw.lstrip("*_ "))
+                in_plan = False
+                continue
+            if head_clean == "ACTION_PLAN":
+                in_plan = True
+                inline = _strip_outer_markdown(val_raw.lstrip("*_ "))
+                if inline:
+                    steps.append(inline)
+                continue
+        if in_plan:
+            cleaned = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", line).strip()
             if cleaned:
                 steps.append(cleaned)
 
@@ -570,7 +618,7 @@ def parse_architect_directive(
     )
 
 
-_GEMINI_CHAT_URL_RE = re.compile(r"/app/[A-Za-z0-9_-]{6,}")
+_GEMINI_CHAT_PATH_RE = re.compile(r"^/(?:u/\d+/)?app/[A-Za-z0-9_-]{8,}$")
 
 
 class GeminiWebTutorProvider:
@@ -618,7 +666,17 @@ class GeminiWebTutorProvider:
 
     @staticmethod
     def is_persistent_chat_url(chat_url: str) -> bool:
-        return bool(_GEMINI_CHAT_URL_RE.search(str(chat_url or "")))
+        raw = str(chat_url or "").strip()
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() != "https" or parsed.netloc.lower() != "gemini.google.com":
+            return False
+        path = parsed.path.rstrip("/")
+        lower_path = path.lower()
+        if lower_path.endswith("/app/settings") or lower_path.endswith("/app/extensions"):
+            return False
+        return bool(_GEMINI_CHAT_PATH_RE.match(path))
 
     def save_thread(self, ticket_id: str, chat_url: str) -> None:
         if not ticket_id or not self.is_persistent_chat_url(chat_url):
@@ -832,8 +890,12 @@ class NotebookLMExpertProvider:
             )
             lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
             for raw_ln in reversed(lines):
-                parsed = json.loads(raw_ln)
-                if parsed.get("id") == 2 and "result" in parsed:
+                try:
+                    parsed = json.loads(raw_ln)
+                except json.JSONDecodeError as exc:
+                    _logger.debug("Skipping non-JSON NotebookLM stdout line: %s", exc)
+                    continue
+                if isinstance(parsed, dict) and parsed.get("id") == 2 and "result" in parsed:
                     content = parsed["result"].get("content") or []
                     text = "\n".join(
                         str(c.get("text", "")) for c in content if isinstance(c, dict)
@@ -1077,16 +1139,27 @@ class MultiExpertCouncil:
             proof_command="pytest -q",
             rounds_used=1,
         )
+        saved_thread_url = (
+            primary.load_threads().get(str(ticket_id))
+            if isinstance(primary, GeminiWebTutorProvider) and ticket_id
+            else None
+        )
+        has_saved_thread = bool(
+            saved_thread_url and GeminiWebTutorProvider.is_persistent_chat_url(saved_thread_url)
+        )
         for rnd in range(1, rounds_cap + 1):
             if rnd == 1:
-                prompt = f"{manifest}\n\nGOAL: {goal}\nCONTEXT: {context[:600]}\n\n{format_spec}"
-                snippets: Tuple[str, ...] = (manifest,)
+                if has_saved_thread:
+                    prompt = f"GOAL: {goal}\nCONTEXT: {context[:600]}\n\n{format_spec}"
+                else:
+                    prompt = f"{manifest}\n\nGOAL: {goal}\nCONTEXT: {context[:600]}\n\n{format_spec}"
+                snippets: Tuple[str, ...] = ()
             else:
                 prompt = (
                     f"Round {rnd} refinement for GOAL: {goal}\n"
                     f"Previous response lacked actionable steps or strategy. {format_spec}"
                 )
-                snippets = (f"Round {rnd} follow-up in same thread",)
+                snippets = ()
 
             if isinstance(primary, GeminiWebTutorProvider):
                 op = primary.query(
@@ -1095,7 +1168,7 @@ class MultiExpertCouncil:
                     notebook_id=None,
                     context_snippets=snippets,
                     ticket_id=ticket_id,
-                    new_thread=(rnd == 1 and not bool(ticket_id and primary.load_threads().get(str(ticket_id)))),
+                    new_thread=(rnd == 1 and not has_saved_thread),
                 )
             else:
                 op = primary.query(
@@ -1127,6 +1200,16 @@ class MultiExpertCouncil:
                 thread_url=thread_url,
                 rounds_used=rnd,
             )
+            explicit_hitl = (
+                last_directive.strategy == ArchitectStrategy.HITL_REQUIRED
+                and any(
+                    ln.strip().lstrip("#").strip().split(":", 1)[0].strip("*_` ").upper() == "STRATEGY"
+                    for ln in op.response_text.splitlines()
+                    if ":" in ln
+                )
+            )
+            if explicit_hitl:
+                return last_directive
             if last_directive.action_steps and last_directive.strategy != ArchitectStrategy.HITL_REQUIRED:
                 return last_directive
 

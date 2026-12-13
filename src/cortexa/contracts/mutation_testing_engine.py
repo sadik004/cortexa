@@ -62,6 +62,8 @@ class _SingleOperatorMutator(ast.NodeTransformer):
 
                 self.mutated = True
 
+                self.current_index += 1
+
                 new_op: ast.operator = ast.Sub() if isinstance(node.op, ast.Add) else ast.Add()
 
                 return ast.copy_location(ast.BinOp(left=node.left, op=new_op, right=node.right), node)
@@ -83,6 +85,8 @@ class _SingleOperatorMutator(ast.NodeTransformer):
             if self.current_index == self.target_index:
 
                 self.mutated = True
+
+                self.current_index += 1
 
                 op0 = node.ops[0]
 

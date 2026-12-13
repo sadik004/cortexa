@@ -12,13 +12,16 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import ipaddress
 import json
 import re
+import socket
 import urllib.error
 import urllib.request
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import urlparse
 
 from cortexa.contracts.models import (
     AutomationAuditSeverity,
@@ -86,6 +89,8 @@ def _to_decimal(raw: Any, default: Decimal = _ZERO) -> Decimal:
     if raw is None:
         return default
     if isinstance(raw, Decimal):
+        if not raw.is_finite():
+            raise ValueError(f"Non-finite Decimal value: {raw!r}")
         return raw
     if isinstance(raw, bool):
         return default
@@ -94,9 +99,12 @@ def _to_decimal(raw: Any, default: Decimal = _ZERO) -> Decimal:
         return default
     cleaned = cleaned.replace("$", "").replace(",", "").replace("%", "").strip()
     try:
-        return Decimal(cleaned)
+        dec = Decimal(cleaned)
     except InvalidOperation as exc:
         raise ValueError(f"Invalid Decimal numeric value: {raw!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Non-finite Decimal value: {raw!r}")
+    return dec
 
 
 def _to_int(raw: Any, default: int = 0) -> int:
@@ -160,8 +168,31 @@ class CampaignRoasFatigueEngine:
     @staticmethod
     def parse_insights_csv(csv_text: str) -> List[Dict[str, Any]]:
         """Parse Meta/Google Ads Insights CSV text into raw row dictionaries."""
-        reader = csv.DictReader(io.StringIO(csv_text.strip()))
-        return [dict(row) for row in reader if any(str(v or "").strip() for v in row.values())]
+        cleaned_csv = csv_text.lstrip("\ufeff").strip()
+        if not cleaned_csv:
+            return []
+        reader = csv.DictReader(io.StringIO(cleaned_csv))
+        rows: List[Dict[str, Any]] = []
+        for row in reader:
+            clean_row = {str(k): v for k, v in row.items() if k is not None}
+            if not any(str(v or "").strip() for v in clean_row.values()):
+                continue
+            norm_row = {str(k).strip().lower(): v for k, v in clean_row.items()}
+            label = str(
+                norm_row.get("campaign_name")
+                or norm_row.get("campaign name")
+                or norm_row.get("campaign")
+                or norm_row.get("ad_set_name")
+                or norm_row.get("ad set name")
+                or norm_row.get("name")
+                or norm_row.get("campaign_id")
+                or norm_row.get("campaign id")
+                or ""
+            ).strip().lower()
+            if label in {"total", "all"} or label.startswith("total:"):
+                continue
+            rows.append(clean_row)
+        return rows
 
     @staticmethod
     def parse_insights_json(json_text: str) -> List[Dict[str, Any]]:
@@ -183,6 +214,7 @@ class CampaignRoasFatigueEngine:
         gross_margin: Union[Decimal, str, int],
         average_order_value: Optional[Union[Decimal, str, int]] = None,
         break_even_cpa: Optional[Union[Decimal, str, int]] = None,
+        target_cpa: Optional[Union[Decimal, str, int]] = None,
         total_business_revenue: Optional[Union[Decimal, str, int]] = None,
     ) -> CampaignPortfolioAuditReport:
         """Audit campaign rows using exact Decimal math and deterministic agency rules."""
@@ -194,6 +226,8 @@ class CampaignRoasFatigueEngine:
         portfolio_be_cpa: Optional[Decimal] = None
         if break_even_cpa is not None:
             portfolio_be_cpa = _q2(_to_decimal(break_even_cpa))
+        elif target_cpa is not None:
+            portfolio_be_cpa = _q2(_to_decimal(target_cpa))
         elif average_order_value is not None:
             portfolio_be_cpa = _q2(_to_decimal(average_order_value) * margin)
 
@@ -300,16 +334,28 @@ class CampaignRoasFatigueEngine:
                     f"LEARNING_LIMITED on '{camp_name}': {weekly_conversions} weekly conversions < {self.learning_min_weekly_conversions}."
                 )
 
-            # 3. WASTED_SPEND_BLEED: zero-conv spend > break_even_cpa OR roas < break_even_roas
+            # 3. WASTED_SPEND_BLEED: zero-conv spend > break_even_cpa, roas < break_even_roas (ecom),
+            #    or cpa > break_even_cpa (lead-gen with conversions > 0 and revenue == 0)
             zero_conv_bleed = conversions == _ZERO and row_be_cpa is not None and spend > row_be_cpa
-            roas_bleed = spend > _ZERO and roas < be_roas
-            if zero_conv_bleed or roas_bleed:
+            roas_bleed = spend > _ZERO and conversions > _ZERO and revenue > _ZERO and roas < be_roas
+            lead_gen_bleed = (
+                conversions > _ZERO
+                and revenue == _ZERO
+                and row_be_cpa is not None
+                and cpa is not None
+                and cpa > row_be_cpa
+            )
+            if zero_conv_bleed or roas_bleed or lead_gen_bleed:
                 flags.append(CampaignFlagType.WASTED_SPEND_BLEED)
                 bleed_count += 1
                 wasted_spend_total += spend
                 if zero_conv_bleed:
                     row_findings.append(
                         f"WASTED_SPEND_BLEED on '{camp_name}': 0 conversions with spend ${spend} > break-even CPA ${row_be_cpa}."
+                    )
+                elif lead_gen_bleed:
+                    row_findings.append(
+                        f"WASTED_SPEND_BLEED on '{camp_name}': Lead-gen CPA ${cpa} > break-even CPA ${row_be_cpa}."
                     )
                 else:
                     row_findings.append(
@@ -393,6 +439,7 @@ class CampaignRoasFatigueEngine:
         gross_margin: Union[Decimal, str, int],
         average_order_value: Optional[Union[Decimal, str, int]] = None,
         break_even_cpa: Optional[Union[Decimal, str, int]] = None,
+        target_cpa: Optional[Union[Decimal, str, int]] = None,
         total_business_revenue: Optional[Union[Decimal, str, int]] = None,
     ) -> CampaignPortfolioAuditReport:
         return self.audit_rows(
@@ -400,6 +447,7 @@ class CampaignRoasFatigueEngine:
             gross_margin=gross_margin,
             average_order_value=average_order_value,
             break_even_cpa=break_even_cpa,
+            target_cpa=target_cpa,
             total_business_revenue=total_business_revenue,
         )
 
@@ -410,6 +458,7 @@ class CampaignRoasFatigueEngine:
         gross_margin: Union[Decimal, str, int],
         average_order_value: Optional[Union[Decimal, str, int]] = None,
         break_even_cpa: Optional[Union[Decimal, str, int]] = None,
+        target_cpa: Optional[Union[Decimal, str, int]] = None,
         total_business_revenue: Optional[Union[Decimal, str, int]] = None,
     ) -> CampaignPortfolioAuditReport:
         return self.audit_rows(
@@ -417,6 +466,7 @@ class CampaignRoasFatigueEngine:
             gross_margin=gross_margin,
             average_order_value=average_order_value,
             break_even_cpa=break_even_cpa,
+            target_cpa=target_cpa,
             total_business_revenue=total_business_revenue,
         )
 
@@ -426,24 +476,43 @@ def _is_n8n_expression(value: str) -> bool:
     return stripped.startswith("={{") or "$env." in stripped or "$vars." in stripped or "$credentials." in stripped
 
 
+def _scan_string_for_secret_patterns(val_str: str, path_label: str, hits: List[str]) -> bool:
+    for sig_name, pat in _SECRET_VALUE_PATTERNS:
+        if pat.search(val_str):
+            hits.append(f"{path_label}[{sig_name}]")
+            return True
+    return False
+
+
 def _scan_object_for_secrets(obj: Any, path_prefix: str, hits: List[str]) -> None:
     """Recursively scan n8n node parameters for hardcoded secrets without recording raw values."""
     if isinstance(obj, Mapping):
+        pair_name = obj.get("name")
+        pair_val = obj.get("value")
+        if (
+            isinstance(pair_name, str)
+            and isinstance(pair_val, str)
+            and _SECRET_KEY_PATTERN.search(pair_name)
+        ):
+            pv = pair_val.strip()
+            if pv and not _is_n8n_expression(pv) and len(pv) >= 8 and not (pv.startswith("<") and pv.endswith(">")):
+                if not _scan_string_for_secret_patterns(pv, f"{path_prefix}.value", hits):
+                    hits.append(f"{path_prefix}.value[secret_key_literal]")
+
         for k, v in obj.items():
             key_str = str(k)
             child_path = f"{path_prefix}.{key_str}" if path_prefix else key_str
             if isinstance(v, str):
                 val_str = v.strip()
-                if not val_str or _is_n8n_expression(val_str):
+                if not val_str:
                     continue
-                matched_sig = False
-                for sig_name, pat in _SECRET_VALUE_PATTERNS:
-                    if pat.search(val_str):
-                        hits.append(f"{child_path}[{sig_name}]")
-                        matched_sig = True
-                        break
-                if not matched_sig and _SECRET_KEY_PATTERN.search(key_str) and len(val_str) >= 8:
-                    # Exclude obvious placeholder strings like "<YOUR_KEY>" or "REPLACE_ME"
+                matched_sig = _scan_string_for_secret_patterns(val_str, child_path, hits)
+                if (
+                    not matched_sig
+                    and not _is_n8n_expression(val_str)
+                    and _SECRET_KEY_PATTERN.search(key_str)
+                    and len(val_str) >= 8
+                ):
                     if not (val_str.startswith("<") and val_str.endswith(">")):
                         hits.append(f"{child_path}[secret_key_literal]")
             else:
@@ -451,6 +520,10 @@ def _scan_object_for_secrets(obj: Any, path_prefix: str, hits: List[str]) -> Non
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
             _scan_object_for_secrets(item, f"{path_prefix}[{idx}]", hits)
+    elif isinstance(obj, str):
+        val_str = obj.strip()
+        if val_str:
+            _scan_string_for_secret_patterns(val_str, path_prefix, hits)
 
 
 class N8nWorkflowAuditor:
@@ -589,16 +662,37 @@ class GhlWebhookAuditor:
     """GoHighLevel lead/webhook attribution, contact-dedup, and live HTTP delivery auditor."""
 
     @staticmethod
+    def _validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
+        clean = str(url).strip()
+        parsed = urlparse(clean)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Invalid webhook_url: {clean!r}")
+        if not allow_private:
+            host = parsed.hostname.strip().lower()
+            addrs: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+            try:
+                addrs.append(ipaddress.ip_address(host))
+            except ValueError:
+                try:
+                    for info in socket.getaddrinfo(host, None):
+                        addrs.append(ipaddress.ip_address(info[4][0]))
+                except OSError:
+                    addrs = []
+            for addr in addrs:
+                if not addr.is_global:
+                    raise ValueError(f"SSRF blocked private/internal webhook target: {clean!r}")
+        return clean
+
+    @staticmethod
     def verify_live_webhook(
         webhook_url: str,
         payload: Mapping[str, Any],
         *,
         timeout_s: float = 10.0,
+        allow_private: bool = False,
     ) -> Tuple[bool, Optional[int], Optional[str]]:
         """Send a real JSON HTTP POST to a local/target webhook endpoint without mocks."""
-        url = str(webhook_url).strip()
-        if not url.startswith(("http://", "https://")):
-            raise ValueError(f"Invalid webhook_url: {url!r}")
+        url = GhlWebhookAuditor._validate_webhook_url(webhook_url, allow_private=allow_private)
         body = json.dumps(dict(payload), ensure_ascii=False, default=str).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -614,6 +708,8 @@ class GhlWebhookAuditor:
             return (False, int(exc.code), f"HTTP {exc.code}: {exc.reason}")
         except urllib.error.URLError as exc:
             return (False, None, f"URLError: {exc.reason}")
+        except (TimeoutError, OSError) as exc:
+            return (False, None, f"Network/Timeout error: {exc}")
 
     def audit_payloads(
         self,
@@ -622,6 +718,7 @@ class GhlWebhookAuditor:
         live_webhook_url: Optional[str] = None,
         live_webhook_payload: Optional[Mapping[str, Any]] = None,
         timeout_s: float = 10.0,
+        allow_private: bool = False,
     ) -> GhlWebhookAuditReport:
         if isinstance(payloads, Mapping):
             items: List[Mapping[str, Any]] = [payloads]
@@ -670,12 +767,13 @@ class GhlWebhookAuditor:
             probe_payload = (
                 dict(live_webhook_payload)
                 if live_webhook_payload is not None
-                else (dict(items[0]) if items else {"event": "cortexa_ghl_healthcheck"})
+                else {"event": "cortexa_ghl_healthcheck"}
             )
             live_delivered, live_status, live_error = self.verify_live_webhook(
                 live_webhook_url,
                 probe_payload,
                 timeout_s=timeout_s,
+                allow_private=allow_private,
             )
 
         findings: List[str] = []

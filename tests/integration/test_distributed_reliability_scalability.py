@@ -207,13 +207,6 @@ class _PgCursor:
                     "leased_until": 0.0,
                 }
                 self._rows = [(tid,)]
-            elif "for update skip locked" in low:
-                cands = [
-                    r for r in self._pool.rows.values()
-                    if r["status"] == "pending" or str(r["status"]).startswith("retry:")
-                ]
-                cands.sort(key=lambda r: (-r["priority"], r["id"]))
-                self._rows = [(cands[0]["id"], cands[0]["url"], cands[0]["operation"], cands[0]["status"])] if cands else []
             elif low.startswith("select id, status from tasks where") and "leased_until" in low:
                 assert params is not None
                 now_val = float(params[0])
@@ -223,6 +216,13 @@ class _PgCursor:
                     if (r["status"] == "running" or str(r["status"]).startswith("running:"))
                     and 0.0 < float(r["leased_until"]) < now_val
                 ]
+            elif "for update skip locked" in low:
+                cands = [
+                    r for r in self._pool.rows.values()
+                    if r["status"] == "pending" or str(r["status"]).startswith("retry:")
+                ]
+                cands.sort(key=lambda r: (-r["priority"], r["id"]))
+                self._rows = [(cands[0]["id"], cands[0]["url"], cands[0]["operation"], cands[0]["status"])] if cands else []
             elif low.startswith("select status from tasks where id"):
                 assert params is not None
                 r = self._pool.rows.get(int(params[0]))

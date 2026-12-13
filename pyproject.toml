@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cortexa"
+version = "1.0.0"
+description = "Cortexa: Autonomous Zero-Token Web Scraping, Host-Aware Crawling & Human Biomechanical Browser Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.5.0",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.42.0", "patchright>=1.42.0", "curl_cffi>=0.6.2"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0"]
+
+[project.scripts]
+cortexa = "cortexa.gateways.cli:main"
+cortexa-mcp = "cortexa.gateways.mcp_server:main"
+cortexa-serve = "cortexa.gateways.rest_api:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+

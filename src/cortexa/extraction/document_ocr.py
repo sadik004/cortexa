@@ -116,7 +116,9 @@ class DocumentOCRPipeline:
             else:
                 extracted_text = norm_text
                 if norm_text:
-                    warnings.append("Used embedded_text_hint fallback")
+                    warnings.append("Used embedded_text_hint fallback: external OCR engine (tesseract/easyocr/rapidocr) not installed on host; fail-closed fallback active")
+                else:
+                    warnings.append("External OCR engine (tesseract/easyocr/rapidocr) not installed on host and no embedded_text_hint provided; fail-closed empty output")
         elif len(processed) == 1:
             extracted_text = norm_text
         else:

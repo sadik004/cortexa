@@ -126,13 +126,16 @@ def find_chrome_executable() -> Optional[Path]:
     return None
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def probe_cdp_version(cdp_url: str, timeout_s: float = 0.8) -> Optional[Dict[str, Any]]:
     """Probe /json/version and confirm a genuine Chromium DevTools JSON response."""
     base = validate_cdp_url(cdp_url)
     url = f"{base}/json/version"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "CortexaCDPHub/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
             if int(resp.status) != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -369,10 +372,11 @@ class SharedChromeCDPHub:
             headers={
                 "Content-Type": "application/json",
                 "User-Agent": "CortexaCDPHub/1.0",
+                "X-Cortexa-Launcher": "1",
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=2.0) as resp:
                 if int(resp.status) != 200:
                     _logger.debug(
                         "Desktop Chrome launcher returned HTTP %s from %s",
@@ -428,11 +432,32 @@ class SharedChromeCDPHub:
         self._write_state_atomic(endpoint)
         return endpoint
 
+    def _ping_desktop_focus(self) -> None:
+        """Best-effort focus ping to desktop launcher so visible Chrome comes to foreground."""
+        if self.headless:
+            return
+        req = urllib.request.Request(
+            f"{self.desktop_launcher_url}/launch-chrome",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "CortexaCDPHub/1.0",
+                "X-Cortexa-Launcher": "1",
+            },
+        )
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=1.0):
+                pass
+        except Exception as exc:
+            _logger.debug("Desktop focus ping skipped: %s", exc)
+
     def ensure_running(self, *, initial_url: str = "about:blank") -> CDPHubEndpoint:
         """Return existing live Chrome CDP Hub endpoint or start a single persistent Chrome instance."""
         safe_initial_url = validate_initial_url(initial_url)
         existing = discover_running_hub(self.profile_dir)
         if existing is not None:
+            self._ping_desktop_focus()
             return existing
 
         lock_fd = self._acquire_file_lock()

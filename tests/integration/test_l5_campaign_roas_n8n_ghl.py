@@ -255,6 +255,7 @@ def test_l5_ghl_webhook_auditor_and_real_local_http_delivery() -> None:
             payloads,
             live_webhook_url=f"{base_url}/ghl-hook",
             live_webhook_payload={"event": "lead_created", "utm_source": "google", "gclid": "G123"},
+            allow_private=True,
         )
         assert report.total_payloads == 3
         assert report.missing_attribution_indices == (2,)
@@ -273,6 +274,7 @@ def test_l5_ghl_webhook_auditor_and_real_local_http_delivery() -> None:
         fail_report = auditor.audit_payloads(
             [{"email": "unique@example.com", "utm_source": "meta", "fbclid": "fb_ok"}],
             live_webhook_url=f"{base_url}/fail",
+            allow_private=True,
         )
         assert fail_report.live_webhook_checked is True
         assert fail_report.live_webhook_delivered is False
@@ -284,6 +286,7 @@ def test_l5_ghl_webhook_auditor_and_real_local_http_delivery() -> None:
         ok_report = auditor.audit_payloads(
             [{"email": "unique@example.com", "utm_source": "meta", "fbclid": "fb_ok"}],
             live_webhook_url=f"{base_url}/ghl-hook",
+            allow_private=True,
         )
         assert ok_report.severity == AutomationAuditSeverity.PASS
         assert ok_report.passed is True
@@ -367,6 +370,7 @@ def test_l5_facade_and_mcp_server_tools_end_to_end() -> None:
                         },
                         "ghl_payloads": [{"email": "lead@brand.com", "utm_source": "google", "gclid": "G99"}],
                         "live_webhook_url": f"{base_url}/mcp-ghl",
+                        "allow_private": True,
                     },
                 },
             }

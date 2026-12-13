@@ -4,9 +4,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import random
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
+
+_PROXY_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^/@\s:]+):([^/@\s]+)@")
+
+
+def _redact_proxy_url(url: str) -> str:
+    return _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(url or ""))
+
+
+def _require_finite_positive(val: float, name: str, *, allow_zero: bool = False) -> float:
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if allow_zero and fval < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {val!r}")
+    if not allow_zero and fval <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {val!r}")
+    return fval
 
 
 @dataclass
@@ -21,6 +39,14 @@ class ProxyArmState:
     ewma_rtt_ms: float = 200.0
     cooldown_until: float = 0.0
 
+    def __repr__(self) -> str:
+        safe_url = _redact_proxy_url(self.proxy_url)
+        return (
+            f"ProxyArmState(proxy_url={safe_url!r}, alpha={self.alpha}, beta={self.beta}, "
+            f"pulls={self.pulls}, successes={self.successes}, failures={self.failures}, "
+            f"ewma_rtt_ms={self.ewma_rtt_ms}, cooldown_until={self.cooldown_until})"
+        )
+
     @property
     def ema_latency_ms(self) -> float:
         return self.ewma_rtt_ms
@@ -31,7 +57,10 @@ class ProxyArmState:
 
     @property
     def empirical_mean(self) -> float:
-        return self.alpha / (self.alpha + self.beta)
+        denom = self.alpha + self.beta
+        if not (math.isfinite(self.alpha) and math.isfinite(self.beta) and math.isfinite(denom)) or denom <= 0.0:
+            return 0.5
+        return self.alpha / denom
 
     def is_available(self, now: Optional[float] = None) -> bool:
         cur = time.time() if now is None else float(now)
@@ -56,10 +85,14 @@ class BanditProxyRotator:
     ) -> None:
         if proxies is not None and len(proxies) == 0:
             raise ValueError("BanditProxyRotator requires at least one proxy URL")
+        _require_finite_positive(decay_gamma, "decay_gamma")
         if not (0.0 < float(decay_gamma) <= 1.0):
             raise ValueError(f"decay_gamma must be in (0.0, 1.0], got {decay_gamma}")
-        if float(tau_latency_ms) <= 0.0:
-            raise ValueError(f"tau_latency_ms must be > 0, got {tau_latency_ms}")
+        _require_finite_positive(tau_latency_ms, "tau_latency_ms")
+        _require_finite_positive(base_cooldown_sec, "base_cooldown_sec", allow_zero=True)
+        _require_finite_positive(exploration_c, "exploration_c", allow_zero=True)
+        _require_finite_positive(rtt_penalty_weight, "rtt_penalty_weight", allow_zero=True)
+        _require_finite_positive(max_cooldown_sec, "max_cooldown_sec", allow_zero=True)
         resolved = list(proxies) if proxies is not None else ["direct://local"]
         self.exploration_c = float(exploration_c)
         self.rtt_penalty_weight = float(rtt_penalty_weight)
@@ -123,12 +156,18 @@ class BanditProxyRotator:
         now: Optional[float] = None,
     ) -> ProxyArmState:
         """Thread-safely updates discounted Beta(alpha, beta), EWMA RTT, and bounded cooldown."""
-        cur = time.time() if now is None else float(now)
+        if now is None:
+            cur = time.time()
+        else:
+            cur = float(now)
+            if not math.isfinite(cur):
+                raise ValueError(f"now must be finite, got {now!r}")
+        lat = _require_finite_positive(latency_ms, "latency_ms", allow_zero=True)
         with self._lock:
             arm = self._arms.setdefault(proxy_url, ProxyArmState(proxy_url=proxy_url))
             self._total_pulls += 1
             arm.pulls += 1
-            arm.ewma_rtt_ms = round((0.7 * arm.ewma_rtt_ms) + (0.3 * max(1.0, float(latency_ms))), 2)
+            arm.ewma_rtt_ms = round((0.7 * arm.ewma_rtt_ms) + (0.3 * max(1.0, lat)), 2)
 
             if success and not is_challenge:
                 arm.successes += 1
@@ -199,10 +238,14 @@ class BanditProxyRotator:
         is_chal = is_challenge or is_waf_challenge or (
             int(status_code) in self._CHALLENGE_CODES if status_code is not None else False
         )
+        if quarantine_seconds is not None:
+            q_sec = _require_finite_positive(quarantine_seconds, "quarantine_seconds", allow_zero=True)
+        else:
+            q_sec = None
         with self._lock:
             arm = self.record_feedback(key, success=False, latency_ms=latency_ms, is_challenge=is_chal)
-            if quarantine_seconds is not None:
-                arm.cooldown_until = time.time() + float(quarantine_seconds)
+            if q_sec is not None:
+                arm.cooldown_until = time.time() + q_sec
             return arm
 
     def export_state(self) -> Dict[str, Dict[str, Any]]:
@@ -224,20 +267,25 @@ class BanditProxyRotator:
 
     def import_state(self, state_map: Dict[str, Dict[str, Any]], blend_weight: float = 0.5) -> None:
         """Thread-safely merges remote arm posteriors via convex combination under self._lock."""
-        w = max(0.0, min(1.0, float(blend_weight)))
+        bw = float(blend_weight)
+        if not math.isfinite(bw):
+            raise ValueError(f"blend_weight must be finite, got {blend_weight!r}")
+        w = max(0.0, min(1.0, bw))
         with self._lock:
             for proxy_url, remote in state_map.items():
+                r_alpha = _require_finite_positive(remote.get("alpha", 1.0), "alpha")
+                r_beta = _require_finite_positive(remote.get("beta", 1.0), "beta")
+                r_rtt = _require_finite_positive(remote.get("ewma_rtt_ms", 200.0), "ewma_rtt_ms", allow_zero=True)
+                r_cd = _require_finite_positive(remote.get("cooldown_until", 0.0), "cooldown_until", allow_zero=True)
                 arm = self._get_or_create_arm(proxy_url)
-                arm.alpha = max(1.0, (1.0 - w) * arm.alpha + w * float(remote.get("alpha", 1.0)))
-                arm.beta = max(1.0, (1.0 - w) * arm.beta + w * float(remote.get("beta", 1.0)))
-                arm.ewma_rtt_ms = round(
-                    (1.0 - w) * arm.ewma_rtt_ms + w * float(remote.get("ewma_rtt_ms", 200.0)),
-                    2,
-                )
-                arm.pulls = max(arm.pulls, int(remote.get("pulls", 0)))
+                arm.alpha = max(1.0, (1.0 - w) * arm.alpha + w * r_alpha)
+                arm.beta = max(1.0, (1.0 - w) * arm.beta + w * r_beta)
+                arm.ewma_rtt_ms = round((1.0 - w) * arm.ewma_rtt_ms + w * r_rtt, 2)
                 arm.successes = max(arm.successes, int(remote.get("successes", 0)))
                 arm.failures = max(arm.failures, int(remote.get("failures", 0)))
+                arm.pulls = max(arm.pulls, int(remote.get("pulls", 0)), arm.successes + arm.failures)
                 arm.consecutive_failures = max(
                     arm.consecutive_failures, int(remote.get("consecutive_failures", 0))
                 )
-                arm.cooldown_until = max(arm.cooldown_until, float(remote.get("cooldown_until", 0.0)))
+                arm.cooldown_until = max(arm.cooldown_until, r_cd)
+            self._total_pulls = max(self._total_pulls, sum(a.pulls for a in self._arms.values()))

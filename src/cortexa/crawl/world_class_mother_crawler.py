@@ -144,7 +144,11 @@ class AdaptiveSchemaSynthesizer:
 
         escaped_val = re.escape(sample_value.strip())
 
-        m = re.search(rf"(<[a-zA-Z0-9]+[^>]*>)\s*{escaped_val}\s*(</[a-zA-Z0-9]+>)", sample_html)
+        m = re.search(rf"(<[a-zA-Z0-9]+[^>]*>(?:\s*<[a-zA-Z0-9]+[^>]*>.*?<\/[a-zA-Z0-9]+>)?)\s*{escaped_val}\s*(</[a-zA-Z0-9]+>)", sample_html, re.DOTALL)
+
+        if not m:
+
+            m = re.search(rf"(</?[a-zA-Z0-9]+[^>]*>)\s*{escaped_val}\s*(</?[a-zA-Z0-9]+>)", sample_html)
 
         if not m:
 
@@ -172,7 +176,17 @@ class AdaptiveSchemaSynthesizer:
 
             m = pat.search(html)
 
-            out[fname] = m.group(1).strip() if m else None
+            if m:
+
+                val = m.group(1).strip()
+
+                val = re.sub(r"<[^>]+>", "", val).strip()
+
+                out[fname] = val
+
+            else:
+
+                out[fname] = None
 
         return out
 

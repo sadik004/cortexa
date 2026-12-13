@@ -186,6 +186,8 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "session_id": {"type": "string"},
                 "html": {"type": "string"},
                 "url": {"type": "string"},
+                "include_aria_tree": {"type": "boolean", "default": False},
+                "max_aria_chars": {"type": "integer", "default": 4000},
             },
         },
     },
@@ -570,6 +572,7 @@ _TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "live_webhook_url": {"type": "string"},
                 "live_webhook_payload": {"type": "object"},
                 "timeout_s": {"type": "number", "default": 10.0},
+                "allow_private": {"type": "boolean", "default": False},
             },
         },
     },
@@ -644,6 +647,28 @@ class CortexaMCPServer:
             "inputSchema": compact_schema,
         }
 
+    _METAS_PROFILE_COMPANION_TOOLS: frozenset[str] = frozenset(
+        {
+            "stealth_open_page",
+            "stealth_get_snapshot",
+            "stealth_navigate",
+            "stealth_click",
+            "stealth_type",
+            "audit_live_funnel",
+            "audit_campaign_roas",
+            "consult_senior_architect",
+        }
+    )
+
+    @staticmethod
+    def _load_metas_bridge() -> Optional[Any]:
+        try:
+            from cortexa.gateways import meta_hospital_tools as _metas_mod
+
+            return _metas_mod
+        except ImportError:
+            return None
+
     @classmethod
     def list_tools(cls, profile: Optional[str] = None) -> List[Dict[str, Any]]:
         selected = (
@@ -651,8 +676,32 @@ class CortexaMCPServer:
             if profile is not None
             else os.environ.get("CORTEXA_MCP_PROFILE", "core")
         )
-        if str(selected).strip().lower() == "full":
-            return list(_TOOL_DEFINITIONS)
+        mode = str(selected).strip().lower()
+        if mode == "metas":
+            metas_mod = cls._load_metas_bridge()
+            metas_defs = (
+                list(getattr(metas_mod, "METAS_TOOL_DEFINITIONS", ()))
+                if metas_mod is not None
+                else []
+            )
+            seen = {str(t.get("name", "")) for t in metas_defs}
+            companions = [
+                cls._compact_tool_definition(t)
+                for t in _TOOL_DEFINITIONS
+                if t.get("name") in cls._METAS_PROFILE_COMPANION_TOOLS
+                and t.get("name") not in seen
+            ]
+            return metas_defs + companions
+        if mode == "full":
+            metas_mod = cls._load_metas_bridge()
+            metas_defs = (
+                list(getattr(metas_mod, "METAS_TOOL_DEFINITIONS", ()))
+                if metas_mod is not None
+                else []
+            )
+            seen = {str(t.get("name", "")) for t in _TOOL_DEFINITIONS}
+            extras = [t for t in metas_defs if str(t.get("name", "")) not in seen]
+            return list(_TOOL_DEFINITIONS) + extras
         return [
             cls._compact_tool_definition(t)
             for t in _TOOL_DEFINITIONS
@@ -706,6 +755,21 @@ class CortexaMCPServer:
             return raw.decode(charset, errors="replace")
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        metas_mod = self._load_metas_bridge()
+        if metas_mod is not None and name in getattr(metas_mod, "METAS_TOOL_NAMES", ()):
+            dispatch_fn = getattr(metas_mod, "dispatch_meta_hospital_tool", None)
+            if callable(dispatch_fn):
+                res = dispatch_fn(name, args)
+            else:
+                router = getattr(self, "_metas_router", None)
+                if router is None:
+                    router = metas_mod.MetaHospitalMcpRouter()
+                    self._metas_router = router
+                res = router.handle_tool_call(name, args)
+            out = self._text_result(res)
+            out["isError"] = not bool(res.get("ok", True))
+            return out
+
         if name == "cortexa_scrape_html":
             return self._text_result(
                 self.sdk.scrape_html(str(args.get("url", "https://localhost")), str(args.get("html", "")))
@@ -834,9 +898,15 @@ class CortexaMCPServer:
             sid = args.get("session_id")
             max_md = int(args.get("max_markdown_chars", 6_000))
             inc_el = bool(args.get("include_elements", False))
+            inc_aria = bool(args.get("include_aria_tree", False))
+            max_aria = int(args.get("max_aria_chars", 4_000))
             if sid and self.live_sessions.has_session(sid):
                 res = self.live_sessions.get_snapshot(
-                    sid, max_markdown_chars=max_md, include_elements=inc_el
+                    sid,
+                    max_markdown_chars=max_md,
+                    include_elements=inc_el,
+                    include_aria_tree=inc_aria,
+                    max_aria_chars=max_aria,
                 )
                 return self._text_result(res)
 
@@ -1273,6 +1343,7 @@ class CortexaMCPServer:
                     live_webhook_url=(str(live_webhook_url) if live_webhook_url else None),
                     live_webhook_payload=args.get("live_webhook_payload"),
                     timeout_s=float(args.get("timeout_s", 10.0)),
+                    allow_private=bool(args.get("allow_private", False)),
                 )
                 .to_dict()
                 if (ghl_payloads is not None or live_webhook_url)

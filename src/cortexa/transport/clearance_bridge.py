@@ -1,6 +1,8 @@
 """Distributed Thread-Safe Browser-to-HTTP Clearance Lease & Session Promotion Bridge."""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import threading
@@ -117,14 +119,23 @@ class BrowserClearanceBridge:
             logger.warning("Failed reading shared_store key %s: %s", key, exc)
         return None
 
-    def _write_shared_json(self, key: str, json_str: str) -> None:
+    def _write_shared_json(self, key: str, json_str: str, ttl_seconds: Optional[float] = None) -> None:
         if self.shared_store is None:
             return
         try:
             if isinstance(self.shared_store, dict):
                 self.shared_store[key] = json_str
             elif hasattr(self.shared_store, "set"):
-                self.shared_store.set(key, json_str)
+                set_fn = self.shared_store.set
+                if ttl_seconds is not None:
+                    try:
+                        sig = inspect.signature(set_fn)
+                        if "ex" in sig.parameters:
+                            set_fn(key, json_str, ex=max(1, int(ttl_seconds)))
+                            return
+                    except (ValueError, TypeError) as sig_exc:
+                        logger.debug("Could not inspect shared_store.set signature: %s", sig_exc)
+                set_fn(key, json_str)
         except Exception as exc:
             logger.warning("Failed writing shared_store key %s: %s", key, exc)
 
@@ -168,7 +179,7 @@ class BrowserClearanceBridge:
             if self.shared_store is not None:
                 json_str = json.dumps(self._serialize_lease(lease))
                 for key in self._store_keys(domain):
-                    self._write_shared_json(key, json_str)
+                    self._write_shared_json(key, json_str, ttl_seconds=lease.ttl_seconds)
 
     def invalidate_lease(self, url: str) -> None:
         domain = self.extract_domain(url)
@@ -218,6 +229,21 @@ class BrowserClearanceBridge:
                 return True
         return False
 
+    def _get_domain_lock(self, domain: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        with self._lock:
+            locks_map = getattr(self, "_domain_async_locks", None)
+            if locks_map is None:
+                locks_map = {}
+                self._domain_async_locks = locks_map
+            loop_locks = locks_map.setdefault(loop_id, {})
+            lock = loop_locks.get(domain)
+            if lock is None:
+                lock = asyncio.Lock()
+                loop_locks[domain] = lock
+            return lock
+
     @staticmethod
     async def _invoke_http_fetcher(
         http_fetcher: Callable[..., Awaitable[Dict[str, Any]]],
@@ -226,14 +252,17 @@ class BrowserClearanceBridge:
         proxy: Optional[str],
         tls_impersonate: str,
     ) -> Dict[str, Any]:
-        try:
+        sig = inspect.signature(http_fetcher)
+        params = list(sig.parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_count = sum(
+            1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if has_varargs or pos_count >= 4:
             return await http_fetcher(url, headers, proxy, tls_impersonate)
-        except TypeError as exc:
-            logger.debug("Falling back to 3-arg/2-arg http_fetcher signature: %s", exc)
-            try:
-                return await http_fetcher(url, headers, proxy)
-            except TypeError:
-                return await http_fetcher(url, headers)
+        if pos_count == 3:
+            return await http_fetcher(url, headers, proxy)
+        return await http_fetcher(url, headers)
 
     async def fetch_with_promotion(
         self,
@@ -270,10 +299,21 @@ class BrowserClearanceBridge:
 
         if self.proxy_rotator is not None and proxy is not None:
             self.proxy_rotator.report_failure(proxy, is_challenge=True, latency_ms=rtt_ms)
-        self.invalidate_lease(url)
         self.stats["challenge_escalations"] += 1
-        new_lease = await browser_clearance_solver(url)
-        self.store_lease(new_lease)
+
+        domain = self.extract_domain(url)
+        dom_lock = self._get_domain_lock(domain)
+        async with dom_lock:
+            existing_lease = self.get_valid_lease(url)
+            if existing_lease is not None and lease is not None and existing_lease is lease:
+                self.invalidate_lease(url)
+                existing_lease = None
+            if existing_lease is not None:
+                new_lease = existing_lease
+            else:
+                new_lease = await browser_clearance_solver(url)
+                if not new_lease.is_expired():
+                    self.store_lease(new_lease)
 
         promoted_headers = new_lease.build_request_headers(extra_headers)
         promoted_tls = getattr(new_lease, "tls_impersonate", "chrome124") or "chrome124"
@@ -292,9 +332,14 @@ class BrowserClearanceBridge:
         ):
             self.proxy_rotator.report_success(new_lease.proxy_url, latency_ms=retry_rtt)
 
-        new_lease.reuse_count += 1
-        self.stats["promoted_http_reuses"] += 1
         promotion_cleared = (retry_status == 200 and not is_still_challenge)
+        if promotion_cleared and not new_lease.is_expired():
+            new_lease.reuse_count += 1
+            self.stats["promoted_http_reuses"] += 1
+        elif not promotion_cleared:
+            async with dom_lock:
+                if self.get_valid_lease(url) is new_lease:
+                    self.invalidate_lease(url)
         return {
             **retry_resp,
             "execution_tier": "HTTP_PROMOTED_AFTER_BROWSER_SOLVE" if promotion_cleared else "CHALLENGE_NOT_CLEARED",

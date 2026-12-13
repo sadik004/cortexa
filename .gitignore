@@ -1,4 +1,38 @@
+# ACI & Environment
 .aci/
+harness.yaml
 .env
 .env.*
 !.env.example
+
+# Python caches, builds & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases, logs, data & scratch outputs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+data/
+reports/
+scratch/
+live_flash_audit.txt
+test_locks.json
+docs/archive/
+shared_canvas_*
+.DS_Store
+Thumbs.db
