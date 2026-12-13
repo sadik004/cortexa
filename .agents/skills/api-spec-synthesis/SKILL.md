@@ -1,6 +1,6 @@
 name: api-spec-synthesis
-description: Discover, synthesize, and execute legitimate public or authorized REST and GraphQL APIs in Cortexa and Nodas using typed ApiEndpointSpec contracts, decoupled vault credentials, and an httpx.AsyncClient fast-path before Playwright fallback.
-API Spec Synthesis (Cortexa & Nodas)
+description: Discover, synthesize, and execute legitimate public or authorized REST and GraphQL APIs in Cortexa using typed ApiEndpointSpec contracts, decoupled vault credentials, and an httpx.AsyncClient fast-path before Playwright fallback.
+API Spec Synthesis (Cortexa)
 Scope & Policy Boundary
 
 Apply ONLY to legitimate public APIs and explicitly authorized REST/GraphQL web application endpoints.
@@ -37,9 +37,9 @@ Reserve Playwright (scrape_live()) strictly as a fallback when no authorized API
 
 Decoupled Vault Boundary (src/cortexa/session/vault_bridge.py):
 
-Implement a CredentialProvider Protocol rather than directly importing nodas.credentials.vault_manager across repositories.
+Implement a CredentialProvider Protocol to keep secret retrieval decoupled across repositories.
 
-NodasCliVaultProvider must pass provider/key lookup payloads to the Nodas DPAPI CLI via stdin JSON only—never via CLI argv, environment dumps, or log output.
+CLI-based vault providers must pass provider/key lookup payloads via stdin JSON only—never via CLI argv, environment dumps, or log output.
 
 Provide EnvVaultProvider as a clean fallback for CI and headless environments.
 

@@ -161,7 +161,6 @@ class CortexaN8nOperator:
             '[data-test-id="canvas"], .node-view-wrapper, '
             'input[type="email"], input[name="emailOrLdapLoginId"], input[autocomplete="email"]'
         ).first.wait_for(state="visible", timeout=15000)
-        # nodas-canvas-hydrate-v1
         try:
             page.bring_to_front()
             page.wait_for_function(
