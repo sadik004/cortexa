@@ -28,14 +28,14 @@
 
 ```text
 src/cortexa/
-├── brain/        # Auditors (ROAS, Consent/EMQ, Funnel), Expert Council, n8n Step Planner
-├── contracts/    # Typed DTOs, n8n UI models, mutation testing contracts
+├── brain/        # Auditors (ROAS, Consent/EMQ, Funnel), Expert Council
+├── contracts/    # Typed DTOs, mutation testing contracts
 ├── core/         # Core configuration, exceptions, and shared primitives
 ├── crawl/        # Mother crawler, priority crawl frontier, SimHash deduplication
 ├── crawler/      # Domain crawling utilities
 ├── distill/      # Zero-token HTML-to-markdown distillation & sanitization
 ├── extraction/   # RAG chunking and document OCR
-├── gateways/     # CLI, SDK, REST API, MCP Server (40 tools), Firecrawl compat, n8n operator
+├── gateways/     # CLI, SDK, REST API, MCP Server (40 tools), Firecrawl compat
 ├── infra/        # Task queue and infrastructure adapters
 ├── kinematics/   # Human kinematics verifier and keystroke dynamics
 ├── knowledge/    # Knowledge and playbook utilities
